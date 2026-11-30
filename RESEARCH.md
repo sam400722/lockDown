@@ -111,6 +111,27 @@ asks for it**.
 
 ---
 
+## 5. Timing attacks and the other usual suspects
+
+What attackers commonly try against a vault, and where lockDown stands. Each one needs a test or a measurement.
+
+| Attack | Where we stand / what to do |
+|---|---|
+| **Timing and other side channels** (measuring how long operations take, cache behaviour, power) | Key-commitment check uses a constant-time compare (`subtle`); AES uses AES-NI or RustCrypto's constant-time software path. To do: confirm every Paranoid layer's crate is constant-time (Serpent and Threefish in particular), check that wrong-password and tampered-file paths don't take measurably different time, run `dudect`-style statistical timing tests on seal/open. |
+| **Offline password cracking** (stealing the file and guessing) | Argon2id 1 GiB per guess. To do: key file / hardware key (sections 1 and 3), and publish a cost-per-guess benchmark on GPUs. |
+| **Malicious or corrupted files** (crafted input to crash or exploit the parser) | Parser bounds every length, and Argon2 settings are capped. To do: `cargo-fuzz` the parser and import path. |
+| **Rollback** (swapping in an older copy of the vault file) | **Not defended today:** an older, validly encrypted vault opens fine. To do: a version counter kept outside the file (OS keystore / TPM) so old copies are refused. |
+| **Old password still works on the backup** | **Real gap today:** `vault.lockdown.bak` keeps the previous version, which still opens with the *old* master password after a password change. To do: re-encrypt or securely delete the backup on password change. |
+| **Cloud and OS backups** | Android auto-backup could copy the vault file off the phone (encrypted, but an offline-cracking target). To do: `allowBackup="false"` and exclusion rules. |
+| **Crash dumps / hibernation** | A crash dump of an unlocked app contains its memory. To do: exclude the app from Windows Error Reporting dumps, plus locked pages (section 2). |
+| **Clipboard sniffing, screen capture, shoulder surfing** | Clipboard clears after 30 s; Android blocks capture. To do: section 4 clipboard flags, Windows capture exclusion, hide-by-default everywhere. |
+| **Fake or tampered app** (repackaged APK, swapped .exe) | APK is signed with our own key. To do: sign the Windows installer, publish checksums, have the app check its own signature on Android. |
+| **Supply chain** (a malicious dependency update) | `Cargo.lock` pins versions. To do: `cargo audit` and `cargo vet` in CI, keep the dependency list short. |
+| **Brute force on the unlock screen** | Every attempt costs a full Argon2 run. To do: increasing delay after failures (honestly cosmetic against someone who has the file itself). |
+| **Cold boot / physical access while unlocked** | Auto-lock limits the window. To do: lock on sleep, screen lock and USB/device events. |
+
+---
+
 ## Ground rules
 
 - Only reviewed primitives in anything that protects real data; experimental parts (like LD-1) can only be added in

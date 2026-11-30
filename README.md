@@ -23,6 +23,8 @@ downgraded settings, export/import merging) and `python tests/e2e_desktop.py` (d
   so they can stay in memory until garbage collection, or longer. Wiping (zeroize) only covers the Rust side.
 - **The whole vault is decrypted in memory while unlocked**, not one field at a time.
 - **No keylogger defense**: the master password is typed on a normal keyboard.
+- **The `.bak` backup still opens with the old master password** after a password change.
+- **No rollback protection**: an older copy of the vault file opens normally.
 - The Android APK hasn't been tested on a real phone yet; the export/import file picker is the least certain part.
 - The encryption is built from reviewed primitives, but this combination and its code have had no outside review.
 
