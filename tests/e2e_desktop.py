@@ -44,10 +44,16 @@ try:
         page.click(".edit button:has-text('Save')"); page.wait_for_selector(".list li:has-text('Wifi')")
         page.click("#newBtn"); page.click("#modalBody button:has-text('Identity')")
         page.fill(".edit input[placeholder=Title]", "Me"); page.fill(".efield input[placeholder='Full name']", "Sam Test")
+        check(page.locator(".edit input[type=checkbox]").count() == 0, "no secret checkboxes in the edit form")
+        page.fill(".efield input[placeholder='ID / passport number']", "P1234567")
         page.click(".edit button:has-text('Save')"); page.wait_for_selector(".list li:has-text('Me')")
 
         listed = page.evaluate("window.__TAURI__.core.invoke('list_items')")
         check(len(listed) == 3, "3 items listed")
+        check("P1234567" in str(listed), "non-password fields (ID number) are sent to the list as normal")
+        page.click(".list li:has-text('Me')")
+        page.wait_for_selector(".detail .val:has-text('P1234567')")
+        check(page.locator(".detail .field:has-text('ID / passport') button[title=Show]").count() == 0, "ID number shown without masking")
         check(SECRET not in str(listed), "list_items never carries the secret password")
         check(SECRET not in page.inner_text("body"), "secret not shown on the page before reveal")
 

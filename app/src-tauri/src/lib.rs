@@ -16,6 +16,12 @@ use zeroize::Zeroizing;
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 const CLIPBOARD_CLEAR_SECS: u64 = 30;
 
+/// Only password fields are secret: hidden until revealed and never sent with the item list. Decided here, from
+/// the field's name, so the rule holds whatever the page sends and for items made by older versions.
+fn is_secret(name: &str) -> bool {
+    name.to_lowercase().contains("password")
+}
+
 struct AppState {
     path: PathBuf,
     vault: Mutex<Option<Vault>>,
@@ -148,10 +154,9 @@ fn list_items(s: State<AppState>) -> Res<Vec<ItemView>> {
                 fields: i
                     .fields
                     .iter()
-                    .map(|f| Field {
-                        name: f.name.clone(),
-                        value: if f.secret { String::new() } else { f.value.clone() },
-                        secret: f.secret,
+                    .map(|f| {
+                        let secret = is_secret(&f.name);
+                        Field { name: f.name.clone(), value: if secret { String::new() } else { f.value.clone() }, secret }
                     })
                     .collect(),
             })
@@ -187,7 +192,10 @@ fn copy_field(app: AppHandle, s: State<AppState>, id: String, field: usize) -> R
 }
 
 #[tauri::command]
-fn save_item(s: State<AppState>, item: Item) -> Res<String> {
+fn save_item(s: State<AppState>, mut item: Item) -> Res<String> {
+    for f in &mut item.fields {
+        f.secret = is_secret(&f.name);
+    }
     with_vault(&s, |v| {
         let id = v.upsert(item).map_err(err)?;
         save(&s.path, v)?;

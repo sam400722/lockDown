@@ -13,9 +13,11 @@ const KINDS = {
   login: { icon: "🔑", label: "Login", fields: [["Username", false], ["Password", true], ["Website", false], ["Notes", false]] },
   note: { icon: "📝", label: "Note", fields: [["Note", false]] },
   identity: { icon: "🪪", label: "Identity", fields: [["Full name", false], ["Email", false], ["Phone", false], ["Address", false],
-    ["Date of birth", false], ["ID / passport number", true], ["Notes", false]] },
+    ["Date of birth", false], ["ID / passport number", false], ["Notes", false]] },
 };
 const MULTILINE = new Set(["Note", "Notes", "Address"]);
+// Only password fields are secret (hidden until revealed, never sent to the list); every other field is shown as is.
+const isSecretName = (name) => /password/i.test(name);
 
 let st = { exists: false, mobile: false };
 let items = [], tab = "all", selected = null;
@@ -149,7 +151,7 @@ function openItem(id) {
       shown = !shown; val.textContent = shown ? await invoke("reveal", { id, field: i }) : "••••••••••";
     } }));
     tools.push(h("button", { class: "icon", title: "Copy", text: "📋", onclick: async () => {
-      await invoke("copy_field", { id, field: i }); toast(f.secret ? "Copied: clears in 30 s" : "Copied");
+      await invoke("copy_field", { id, field: i }); toast("Copied: clears in 30 s");
     } }));
     return h("div", { class: "field" }, h("div", { class: "name", text: f.name }), h("div", { class: "row" }, val, ...tools));
   });
@@ -180,20 +182,19 @@ async function editItem(id, kindName) {
   const box = h("div");
   const row = (f) => {
     const multi = MULTILINE.has(f.name);
-    const val = multi ? h("textarea", { placeholder: f.name }) : h("input", { type: f.secret ? "password" : "text", placeholder: f.name, spellcheck: "false", autocomplete: "off" });
+    const val = multi ? h("textarea", { placeholder: f.name }) : h("input", { type: isSecretName(f.name) ? "password" : "text", placeholder: f.name, spellcheck: "false", autocomplete: "off" });
     val.value = f.value;
     const name = h("input", { value: f.name, placeholder: "Field name" });
-    const secret = h("input", { type: "checkbox" }); secret.checked = f.secret;
     const tools = h("div", { class: "tools" });
     if (!multi) {
       tools.append(h("button", { class: "icon", type: "button", title: "Show / hide", text: "👁", onclick: () => { val.type = val.type === "password" ? "text" : "password"; } }));
-      if (f.secret || /pass/i.test(f.name)) tools.append(h("button", { class: "icon", type: "button", title: "Generate", text: "🎲", onclick: () => genInto(val) }));
+      if (isSecretName(f.name)) tools.append(h("button", { class: "icon", type: "button", title: "Generate", text: "🎲", onclick: () => genInto(val) }));
     }
     const el = h("div", { class: "efield" },
-      h("div", { class: "nm" }, name, h("label", { class: "check" }, secret, "secret"),
+      h("div", { class: "nm" }, name,
         h("button", { class: "icon", type: "button", title: "Remove field", text: "✕", onclick: () => el.remove() })),
       val, tools);
-    el.read = () => ({ name: name.value.trim(), value: val.value, secret: secret.checked });
+    el.read = () => ({ name: name.value.trim(), value: val.value, secret: isSecretName(name.value) });
     return el;
   };
   for (const f of it.fields) box.append(row(f));
