@@ -1,0 +1,119 @@
+# lockDown research plan
+
+lockDown is also a test bed. These are the areas we're going to explore, with an honest note on what's achievable
+for each. Every experiment gets the same treatment: measure before and after, write down what worked and what
+didn't, and keep the attack tests passing.
+
+---
+
+## 1. The Paranoid protocol
+
+**Idea:** a layered encryption protocol where every step is unrelated to the others: different math families,
+designers, keys and implementations. No single tool or breakthrough gets an attacker through all of it.
+
+**Planned stages**
+
+| Stage | Choice | Hedges against |
+|---|---|---|
+| Password → key | Argon2id **and** scrypt, run one after the other | A weakness in one memory-hard design |
+| Key splitting | HKDF-SHA512 combined with HKDF-SHA3-512 (outputs combined) | A break of SHA-2 or of SHA-3 (Keccak) |
+| Layer 1 | XChaCha20 (ARX, Bernstein) | |
+| Layer 2 | AES-256 (SPN, Daemen–Rijmen / NIST) | |
+| Layer 3 | Serpent-256 (32 rounds, Anderson–Biham–Knudsen) | A cryptanalytic break of any one or three of these |
+| Layer 4 | Threefish-1024 (large-block ARX, Schneier et al.) | ...and Grover's algorithm: a 1024-bit key keeps 512-bit strength |
+| Tamper check | Per-layer tags + KMAC/HMAC-SHA3-512 over the whole message | Forgery |
+| Second factor | Key file (desktop) / hardware-bound key (Android Keystore, StrongBox) | Password guessing |
+| Experimental | **LD-1**, our own mixing layer, outermost | Research only: provably adds no weakness, provably adds no strength |
+
+**What we have to deliver**
+- `PARANOID.md`: an exact spec, with the rules for independent keys and nonces and the reasoning for the layer order.
+  Maurer–Massey (1993) showed that in some models a cascade is only as strong as its *first* cipher, so order matters.
+- A written security argument: a reduction showing confidentiality holds if **any one** layer and either hash
+  family holds (IND-CPA, independent keys). Chosen-ciphertext security doesn't automatically carry through
+  composition (Dodis–Katz 2005), so that needs its own argument.
+- Implementation using different crates/authors where possible, plus the existing attack tests run against every layer.
+- LD-1 evaluated honestly: SAT/MILP differential and linear trail search, and Gohr-style (CRYPTO 2019) neural
+  distinguishers on reduced rounds. We publish the results either way.
+
+**Single points of failure diversity can't remove:** the key derivation step, the password, the OS random number
+generator, the device itself (malware, memory), and mistakes in the protocol's own composition. Paranoid's claim is
+limited to: *breaking the encryption needs independent breakthroughs against unrelated designs.*
+
+---
+
+## 2. Defenses against memory inspection
+
+**Threat:** malware, a debugger, a memory dump, the swap file or hibernation file reading secrets while the vault is
+unlocked.
+
+**Honest limit:** an attacker with administrator/root or kernel access can read any process's memory while it runs.
+The goal is to shrink **what** is in memory, **for how long**, and **where**, not to make it impossible.
+
+**To explore**
+- [ ] Move all secret entry and display out of the webview's JavaScript (the biggest gap today). Options: native
+      password fields, or a Rust-rendered secret view, so JS only ever sees placeholders.
+- [ ] Keep the vault **encrypted in RAM** and decrypt one field only when it's used, then wipe it. Prior art:
+      Windows `CryptProtectMemory`, KeePass's in-memory protection, memguard-style enclaves.
+- [ ] Lock key pages in RAM so they never reach swap or hibernation (`VirtualLock` / `mlock`), with guard pages
+      around them (`memsec`, `secrecy` crates).
+- [ ] Hardware-held keys: TPM on Windows; Android Keystore / StrongBox, so the key-wrapping key never sits in app memory.
+- [ ] Process hardening: Windows process mitigation policies, denying debugger attach where the OS allows it.
+      Anti-debug tricks can be bypassed easily, so they're defense in depth, not a defense.
+- [ ] Measure it: dump our own process memory during a test session and search it for known test secrets.
+      This becomes a regression test: "secret X must not appear in a memory dump taken at step Y."
+
+---
+
+## 3. Defenses against keyloggers
+
+**Threat:** software recording the master password as it's typed. Anti-keylogger tools (keystroke-encryption tools
+like KeyScrambler, and others) show partial defenses are possible.
+
+**Honest limit:** user-mode defenses stop user-mode keyloggers (keyboard hooks, `GetAsyncKeyState` polling, raw
+input). A kernel-level keylogger or a compromised keyboard driver sees keys before any app does. The strongest
+defense is **not typing the secret at all**.
+
+**To explore**
+- [ ] Unlock without typing: Windows Hello / TPM, a FIDO2 security key (hmac-secret extension), fingerprint on
+      Android. The password remains as a fallback.
+- [ ] A randomized on-screen keypad for the master password (defeats keystroke loggers). Pair it with screen-capture
+      blocking: `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` on Windows, `FLAG_SECURE` on Android (already on).
+- [ ] Keystroke noise: inject decoy keystrokes the app filters out but a hook-based logger records. Research how
+      keystroke-encryption tools work and what they can and can't stop.
+- [ ] Android keyboards are the main keylogger risk on phones: an in-app keypad, plus `IME_FLAG_NO_PERSONALIZED_LEARNING`
+      and no-suggestion flags so the system keyboard doesn't learn or store the password.
+- [ ] Split entry: part typed, part clicked or picked, so no single channel has the whole password.
+- [ ] Test it: run known open-source keylogger techniques against our own app in a VM and record which ones it beats.
+
+---
+
+## 4. No plaintext where it can be grabbed
+
+**Goal:** plaintext secrets never on disk, never in swap, never on the network, never in long-lived memory.
+
+**Honest limit:** "absolutely no plaintext in memory" can't be fully achieved. The CPU has to handle plaintext in
+registers and RAM to show a password or type it into another app, and a displayed password is in the screen buffer.
+What's achievable is that plaintext exists **only briefly, only in protected memory, and only when the user
+asks for it**.
+
+**To explore**
+- [x] Disk: only encrypted vault files and exports are written (done; `nothing_readable_in_the_file` test).
+- [x] Network: lockDown has no network code; the page's CSP only allows the app's own IPC.
+- [ ] Remove the `INTERNET` permission from the Android app (Tauri's template adds it), so the OS itself forbids
+      network access. Confirm the app still works without it.
+- [ ] Swap/hibernation: locked pages (see 2).
+- [ ] Clipboard: shorter clear time, Android's `EXTRA_IS_SENSITIVE` flag so the clipboard preview hides it,
+      Windows clipboard-history exclusion (`ExcludeClipboardContentFromMonitorProcessing`).
+- [ ] IPC: no secret crosses Rust → JS in plain form (see 2). Measure it by logging every IPC payload in a test build
+      and checking for test secrets.
+- [ ] Future sync/sharing: only post-quantum hybrid encryption (X25519 + ML-KEM + Classic McEliece), so nothing
+      readable ever travels.
+
+---
+
+## Ground rules
+
+- Only reviewed primitives in anything that protects real data; experimental parts (like LD-1) can only be added in
+  ways that provably can't weaken the rest.
+- Every claim gets a test or a measurement. A defense that isn't tested doesn't count.
+- Write down failures as carefully as successes.
