@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>lockDown</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <!-- Create / unlock -->
+  <section id="lockScreen" class="lock hidden">
+    <div class="lockCard">
+      <div class="logo">🔐</div>
+      <h1>lockDown</h1>
+      <p id="lockHint" class="muted"></p>
+      <form id="lockForm" autocomplete="off">
+        <input id="pw1" type="password" placeholder="Master password" autocomplete="off" spellcheck="false">
+        <input id="pw2" type="password" placeholder="Repeat master password" class="hidden" autocomplete="off">
+        <div id="strength" class="strength hidden"><div class="bar"><i></i></div><span></span></div>
+        <button id="lockBtn" type="submit" class="primary"></button>
+        <p id="lockErr" class="err"></p>
+      </form>
+      <p class="tiny muted">Argon2id → XChaCha20-Poly1305 → AES-256-GCM-SIV. Nothing leaves this device.</p>
+    </div>
+  </section>
+
+  <!-- The vault -->
+  <section id="vaultScreen" class="vault hidden">
+    <header class="top">
+      <input id="search" type="search" placeholder="Search" autocomplete="off">
+      <button id="newBtn" class="primary" title="New item">＋ New</button>
+      <button id="settingsBtn" class="icon" title="Settings">⚙️</button>
+      <button id="lockNow" class="icon" title="Lock">🔒</button>
+    </header>
+    <nav id="tabs" class="tabs">
+      <button data-tab="all" class="on">All</button>
+      <button data-tab="login">Logins</button>
+      <button data-tab="note">Notes</button>
+      <button data-tab="identity">Identities</button>
+      <button data-tab="fav">★</button>
+    </nav>
+    <div class="panes">
+      <ul id="list" class="list"></ul>
+      <article id="detail" class="detail"><p class="muted center">Pick an item, or make a new one.</p></article>
+    </div>
+  </section>
+
+  <!-- Dialogs -->
+  <div id="modal" class="modalBack hidden"><div class="modal" id="modalBody"></div></div>
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,272 @@
+//! The commands the lockDown window calls. All crypto happens in `lockdown-core`; this layer keeps the one
+//! unlocked vault in memory, saves it to disk after every change, and never hands a secret to the page unless
+//! the user asks to see or edit it. Copying a secret goes straight from Rust to the clipboard and is cleared
+//! again after 30 seconds.
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use base64::Engine as _;
+use lockdown_core::{generate_password, Field, Item, KdfParams, MergeReport, Vault};
+use serde::Serialize;
+use tauri::{AppHandle, Manager, State};
+use tauri_plugin_clipboard_manager::ClipboardExt;
+use zeroize::Zeroizing;
+
+const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+const CLIPBOARD_CLEAR_SECS: u64 = 30;
+
+struct AppState {
+    path: PathBuf,
+    vault: Mutex<Option<Vault>>,
+}
+
+type Res<T> = Result<T, String>;
+
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+/// Argon2id strength for new vaults and exports made on this device.
+fn kdf() -> KdfParams {
+    if cfg!(any(target_os = "android", target_os = "ios")) { KdfParams::MOBILE } else { KdfParams::DESKTOP }
+}
+
+/// Runs slow work (Argon2id takes about a second by design) off the UI thread.
+async fn blocking<T: Send + 'static>(app: AppHandle, f: impl FnOnce(&AppState) -> Res<T> + Send + 'static) -> Res<T> {
+    tauri::async_runtime::spawn_blocking(move || f(&app.state::<AppState>())).await.map_err(err)?
+}
+
+/// Writes the vault safely: to a temporary file first, keeping the previous version as `.bak`, so a crash or
+/// full disk mid-write can never leave you with a broken vault.
+fn save(path: &PathBuf, v: &Vault) -> Res<()> {
+    let tmp = path.with_extension("lockdown.tmp");
+    std::fs::write(&tmp, v.to_bytes()).map_err(err)?;
+    if path.exists() {
+        std::fs::copy(path, path.with_extension("lockdown.bak")).map_err(err)?;
+    }
+    std::fs::rename(&tmp, path).map_err(err)
+}
+
+fn with_vault<T>(s: &AppState, f: impl FnOnce(&mut Vault) -> Res<T>) -> Res<T> {
+    let mut g = s.vault.lock().map_err(err)?;
+    let v = g.as_mut().ok_or("locked")?;
+    f(v)
+}
+
+// ---------------------------------------------------------------------------------------------- lock & unlock
+
+#[derive(Serialize)]
+struct Status {
+    exists: bool,
+    unlocked: bool,
+    mobile: bool,
+}
+
+#[tauri::command]
+fn status(s: State<AppState>) -> Status {
+    Status {
+        exists: s.path.exists(),
+        unlocked: s.vault.lock().map(|g| g.is_some()).unwrap_or(false),
+        mobile: cfg!(any(target_os = "android", target_os = "ios")),
+    }
+}
+
+#[tauri::command]
+async fn create_vault(app: AppHandle, password: String) -> Res<()> {
+    let password = Zeroizing::new(password);
+    blocking(app, move |s| {
+        if s.path.exists() {
+            return Err("a vault already exists".into());
+        }
+        let v = Vault::create(password.as_bytes(), kdf()).map_err(err)?;
+        save(&s.path, &v)?;
+        *s.vault.lock().map_err(err)? = Some(v);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn unlock(app: AppHandle, password: String) -> Res<()> {
+    let password = Zeroizing::new(password);
+    blocking(app, move |s| {
+        let bytes = std::fs::read(&s.path).map_err(err)?;
+        let v = Vault::open(&bytes, password.as_bytes()).map_err(err)?;
+        *s.vault.lock().map_err(err)? = Some(v);
+        Ok(())
+    })
+    .await
+}
+
+/// Drops the unlocked vault; its keys and items are wiped from memory as it goes.
+#[tauri::command]
+fn lock(s: State<AppState>) {
+    if let Ok(mut g) = s.vault.lock() {
+        *g = None;
+    }
+}
+
+#[tauri::command]
+async fn change_password(app: AppHandle, current: String, new: String) -> Res<()> {
+    let (current, new) = (Zeroizing::new(current), Zeroizing::new(new));
+    blocking(app, move |s| {
+        let bytes = std::fs::read(&s.path).map_err(err)?;
+        Vault::open(&bytes, current.as_bytes()).map_err(|_| "the current password is wrong".to_string())?;
+        with_vault(s, |v| {
+            v.change_password(new.as_bytes(), kdf()).map_err(err)?;
+            save(&s.path, v)
+        })
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------------------------- items
+
+/// An item as the list shows it: secret values are left out until the user reveals or edits them.
+#[derive(Serialize)]
+struct ItemView {
+    id: String,
+    kind: String,
+    title: String,
+    favorite: bool,
+    modified: i64,
+    fields: Vec<Field>,
+}
+
+#[tauri::command]
+fn list_items(s: State<AppState>) -> Res<Vec<ItemView>> {
+    with_vault(&s, |v| {
+        Ok(v.items()
+            .into_iter()
+            .map(|i| ItemView {
+                id: i.id.clone(),
+                kind: i.kind.clone(),
+                title: i.title.clone(),
+                favorite: i.favorite,
+                modified: i.modified,
+                fields: i
+                    .fields
+                    .iter()
+                    .map(|f| Field {
+                        name: f.name.clone(),
+                        value: if f.secret { String::new() } else { f.value.clone() },
+                        secret: f.secret,
+                    })
+                    .collect(),
+            })
+            .collect())
+    })
+}
+
+/// The whole item, secrets included, for the edit form.
+#[tauri::command]
+fn get_item(s: State<AppState>, id: String) -> Res<Item> {
+    with_vault(&s, |v| v.get(&id).cloned().ok_or_else(|| "no such item".into()))
+}
+
+#[tauri::command]
+fn reveal(s: State<AppState>, id: String, field: usize) -> Res<String> {
+    with_vault(&s, |v| {
+        v.get(&id).and_then(|i| i.fields.get(field)).map(|f| f.value.clone()).ok_or_else(|| "no such field".into())
+    })
+}
+
+/// Copies a field to the clipboard and clears it after 30 seconds, if it still holds that value.
+#[tauri::command]
+fn copy_field(app: AppHandle, s: State<AppState>, id: String, field: usize) -> Res<()> {
+    let value = Zeroizing::new(reveal(s, id, field)?);
+    app.clipboard().write_text(value.to_string()).map_err(err)?;
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(CLIPBOARD_CLEAR_SECS));
+        if app.clipboard().read_text().map(|t| t == *value).unwrap_or(false) {
+            let _ = app.clipboard().write_text(String::new());
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn save_item(s: State<AppState>, item: Item) -> Res<String> {
+    with_vault(&s, |v| {
+        let id = v.upsert(item).map_err(err)?;
+        save(&s.path, v)?;
+        Ok(id)
+    })
+}
+
+#[tauri::command]
+fn delete_item(s: State<AppState>, id: String) -> Res<()> {
+    with_vault(&s, |v| {
+        v.delete(&id).map_err(err)?;
+        save(&s.path, v)
+    })
+}
+
+#[tauri::command]
+fn generate(length: usize, symbols: bool) -> String {
+    generate_password(length, symbols).to_string()
+}
+
+// ---------------------------------------------------------------------------------------------- moving between devices
+
+/// The export file, base64-encoded for the trip to the page, which writes it where the user chose.
+#[tauri::command]
+async fn export_vault(app: AppHandle, password: String) -> Res<String> {
+    let password = Zeroizing::new(password);
+    blocking(app, move |s| with_vault(s, |v| Ok(B64.encode(v.export(password.as_bytes(), kdf()).map_err(err)?)))).await
+}
+
+#[tauri::command]
+async fn import_vault(app: AppHandle, data: String, password: String) -> Res<MergeReport> {
+    let password = Zeroizing::new(password);
+    blocking(app, move |s| {
+        let bytes = B64.decode(data).map_err(|_| "not a lockDown file".to_string())?;
+        with_vault(s, |v| {
+            let r = v.import(&bytes, password.as_bytes()).map_err(err)?;
+            save(&s.path, v)?;
+            Ok(r)
+        })
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------------------------- start
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .setup(|app| {
+            #[allow(unused_mut)]
+            let mut dir = app.path().app_data_dir()?;
+            // Debug builds only: tests point the app at a throwaway folder instead of the real vault.
+            #[cfg(debug_assertions)]
+            if let Some(d) = std::env::var_os("LOCKDOWN_TEST_DIR") {
+                dir = d.into();
+            }
+            std::fs::create_dir_all(&dir)?;
+            app.manage(AppState { path: dir.join("vault.lockdown"), vault: Mutex::new(None) });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            status,
+            create_vault,
+            unlock,
+            lock,
+            change_password,
+            list_items,
+            get_item,
+            reveal,
+            copy_field,
+            save_item,
+            delete_item,
+            generate,
+            export_vault,
+            import_vault
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running lockDown");
+}

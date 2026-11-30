@@ -1,0 +1,12 @@
+[workspace]
+members = ["core", "app/src-tauri"]
+resolver = "2"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+
+# Argon2 with 1 GiB is far too slow unoptimized; build dependencies optimized even in debug builds.
+[profile.dev.package."*"]
+opt-level = 3
