@@ -132,6 +132,78 @@ What attackers commonly try against a vault, and where lockDown stands. Each one
 
 ---
 
+## 6. Anti-debugging
+
+**Threat:** someone attaching a debugger or instrumentation tool (x64dbg, WinDbg, Frida, gdb) to the running app to
+read keys and items, or to skip checks.
+
+**Honest limit:** every anti-debug check runs on a machine the attacker controls, so an administrator/root attacker
+can patch it out. These techniques raise the effort and stop casual and automated tools; they don't stop a
+determined expert. Some of them are real OS protections, though, not just tricks:
+
+**To explore**
+- [ ] **Real protections:**
+  - Windows: tighten our own process's security descriptor so other non-admin processes can't open it with
+    `PROCESS_VM_READ` / `PROCESS_VM_WRITE`, and enable process mitigation policies (signed-images-only, no dynamic code).
+  - Android/Linux: `prctl(PR_SET_DUMPABLE, 0)`, which blocks non-root `ptrace` attach and core dumps.
+  - Android: release builds are already `debuggable=false`; keep it that way.
+- [ ] **Detection** (bypassable, defense in depth): `IsDebuggerPresent`, `CheckRemoteDebuggerPresent`,
+      `NtQueryInformationProcess` debug port/flags, timing checks around sensitive code, Frida/root detection on Android.
+- [ ] **Response policy:** if a debugger is detected while unlocked, lock and wipe immediately. Never "punish" by
+      deleting the vault: false positives would destroy user data.
+- [ ] **Test it:** attach each common tool in a VM and record which checks catch it and how quickly each is bypassed.
+
+---
+
+## 7. Signed, timestamped files
+
+**What we already have:** every vault and export file is authenticated (AEAD tags + key commitment), so any change
+by someone without the key is detected. Signatures add things a MAC can't:
+
+- **Proof of origin to someone else:** an export signed by "Sam's PC" can be checked on the phone without sharing a secret.
+- **Freshness / anti-rollback:** a signed timestamp and counter let the app refuse an older copy (closes the
+  rollback gap in section 5).
+
+**To explore**
+- [ ] Each device gets a signing keypair, stored inside the vault: **hybrid Ed25519 + ML-DSA-65**, optionally
+      **SLH-DSA** (hash-based, the most conservative post-quantum signature). A file is valid only if every
+      signature checks.
+- [ ] Signed header fields: format version, **monotonic save counter**, timestamp, device ID, and a hash of the
+      encrypted body. Import shows who made the file and when, and warns if it's older than what you have.
+- [ ] Anchor the counter outside the file so an attacker can't just restore an old file *and* its old signature:
+      TPM NV counter on Windows, Android Keystore/StrongBox on phones.
+- [ ] **Honest limits on timestamps:** a timestamp made on the user's own device proves nothing to someone who holds
+      that device's key, because clocks can be set. Trusted timestamps (RFC 3161 timestamp authorities) need the
+      network, which conflicts with section 4's no-network goal. They could be optional, for exports only. The
+      hardware counter, not the clock, is what stops rollback.
+
+---
+
+## 8. Integrity of every record
+
+**Idea:** keep a hash of each record so no individual login, note or identity can be changed, removed, reordered or
+rolled back from outside without detection.
+
+**What we already have:** the whole body is one authenticated blob, so changing *any* record is already detected.
+Per-record integrity becomes essential once records are stored or decrypted individually (section 2's
+encrypted-in-RAM idea, future per-item sync), and it gives a change history.
+
+**To explore**
+- [ ] **Keyed hashes only** (HMAC-SHA3 / BLAKE3 keyed with a vault subkey), never plain hashes. A plain hash of a
+      record holding a short password lets an attacker test guesses offline against the hash. Hashes must be
+      secret too.
+- [ ] A **Merkle tree** over all records, with the root bound into the signed header (section 7): proves the exact set
+      of records, catches removal or reordering of single records, and allows checking or syncing one record
+      without decrypting all.
+- [ ] A **hash-chained change log**: each edit records (record ID, keyed hash of the new version, previous log
+      hash). Tamper-evident history, so an edit made outside the app breaks the chain. Useful for "what changed
+      since my last export".
+- [ ] In-memory checks: re-verify a record's keyed hash before showing or copying it, to catch memory tampering
+      by other processes (defense in depth; an attacker with full memory access can also fix up the hash).
+- [ ] Test it: edit, delete, swap and duplicate single records in a decrypted test copy and check each is caught.
+
+---
+
 ## Ground rules
 
 - Only reviewed primitives in anything that protects real data; experimental parts (like LD-1) can only be added in
