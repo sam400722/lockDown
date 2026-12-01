@@ -110,6 +110,12 @@ function unlockingView(on) {
   $("lockForm").classList.toggle("hidden", on);
   $("unlocking").classList.toggle("hidden", !on);
 }
+
+// What the welcome screen is doing: "create" (no vault yet), "unlock", or "upgrade" (a lockDown v0.1 vault, which
+// gets its key file and is re-encrypted as Paranoid on this unlock).
+let mode = "create";
+let keyFilePath = null; // where the key file is, for unlocking; only the path ever reaches the page
+
 async function showLock() {
   st = await invoke("status");
   document.body.classList.toggle("mobile", st.mobile);
@@ -117,45 +123,125 @@ async function showLock() {
   closeModal();
   $("vaultScreen").classList.add("hidden"); $("lockScreen").classList.remove("hidden");
   unlockingView(false);
-  const creating = !st.exists;
-  setTitle(creating ? "New vault" : "Locked");
+  mode = !st.exists ? "create" : st.version === 1 ? "upgrade" : "unlock";
+  const creating = mode === "create";
+  keyFilePath = st.keyFile || null;
+  setTitle(creating ? "New vault" : mode === "upgrade" ? "Upgrade" : "Locked");
   $("pw2Row").classList.toggle("hidden", !creating);
   // The arrow sits beside the last box to fill in: the confirm box when creating, so the form reads as two steps.
   (creating ? $("pw2Line") : $("pw1").parentElement).append($("lockBtn"));
   $("strength").classList.toggle("hidden", !creating);
   $("tileName").textContent = creating ? "New vault" : "My vault";
   $("pw1Label").textContent = creating ? "Choose a master password" : "Type your master password";
-  $("lockHint").textContent = creating
-    ? "To begin, choose a master password. It can't be recovered: if you forget it, the vault is gone for good."
-    : "To begin, type your master password.";
-  lockLabel(creating ? "Create vault" : "Unlock");
+  $("lockHint").textContent = {
+    create: "To begin, choose a master password. Next you'll save a key file. You need both to open the vault: lose either and it's gone for good.",
+    unlock: "To begin, type your master password. Your key file is needed too.",
+    upgrade: "lockDown now protects vaults with Paranoid: four layers of encryption and a key file. Type your password, then save your new key file.",
+  }[mode];
+  lockLabel(creating ? "Create vault" : mode === "upgrade" ? "Upgrade and unlock" : "Unlock");
+  showKeyFile();
   $("pw1").value = $("pw2").value = ""; $("lockErr").textContent = "";
   showStrength("");
   $("pw1").focus();
 }
-$("pw1").addEventListener("input", () => { if (!st.exists) showStrength($("pw1").value); });
+
+/** A long path as drive + file name ("E:\…\lockDown.ldkey"); short paths stay whole. */
+function shortPath(p) {
+  if (p.length <= 40) return p;
+  const parts = p.split(/[\\/]/);
+  return parts[0] + "\\…\\" + parts[parts.length - 1];
+}
+
+/** The key-file line under the password: where it was found, or how to supply it. */
+function showKeyFile() {
+  const row = $("kfRow");
+  row.classList.toggle("hidden", mode !== "unlock");
+  row.classList.toggle("missing", !keyFilePath);
+  $("kfText").textContent = keyFilePath ? `Key file: ${shortPath(keyFilePath)}` : "Key file not found. Insert the USB stick with it, or browse to it.";
+  $("kfText").title = keyFilePath || "";
+  $("kfAgain").classList.toggle("hidden", !!keyFilePath);
+}
+$("kfBrowse").addEventListener("click", async (e) => {
+  e.preventDefault();
+  const p = await T.dialog.open({ multiple: false, directory: false, filters: st.mobile ? undefined : [{ name: "lockDown key file", extensions: ["ldkey"] }] });
+  if (p) { keyFilePath = p; showKeyFile(); $("lockErr").textContent = ""; $("pw1").focus(); }
+});
+$("kfAgain").addEventListener("click", async (e) => {
+  e.preventDefault();
+  st = await invoke("status"); keyFilePath = st.keyFile || null; showKeyFile();
+  if (!keyFilePath) $("lockErr").textContent = "Still not found. Check the USB stick is plugged in, or browse to the file.";
+  else $("lockErr").textContent = "";
+});
+// A key file dropped onto the window.
+T.event.listen("tauri://drag-drop", (ev) => {
+  const p = ((ev.payload && ev.payload.paths) || [])[0];
+  if (!p || mode !== "unlock" || $("lockScreen").classList.contains("hidden")) return;
+  if (!/\.ldkey$/i.test(p)) { $("lockErr").textContent = "That isn't a key file. Key files end in .ldkey."; return; }
+  keyFilePath = p; showKeyFile(); $("lockErr").textContent = ""; $("pw1").focus();
+});
+
+/** Asks where to save a new key file. Debug builds under test use a test folder instead of the dialog. */
+async function pickNewKeyFilePath(name = "lockDown.ldkey") {
+  if (st.testKeyDir) return `${st.testKeyDir}\\${Date.now()}-${name}`;
+  return T.dialog.save({ defaultPath: name, filters: st.mobile ? undefined : [{ name: "lockDown key file", extensions: ["ldkey"] }] });
+}
+
+/** Explains the key file, then asks where to save it. Resolves to the path, or null if the user backed out. */
+async function keyFileStep() {
+  const go = await ask(
+    "Next, lockDown makes your key file. Save it somewhere that isn't this computer's lockDown folder, ideally a " +
+    "USB stick. Every unlock needs your password and this file. If you lose every copy, the vault can't be opened.",
+    { title: "Your key file", yes: "Continue", no: "Cancel", kind: "info" });
+  return go ? pickNewKeyFilePath() : null;
+}
+
+/** After creating or upgrading: offer to save a second copy of the key file. */
+async function offerKeyFileCopy() {
+  if (!(await ask("Save a second copy of the key file somewhere else? If the first copy is lost, this one still opens the vault.",
+    { title: "A second copy", yes: "Save a copy", no: "Not now", kind: "info" }))) return;
+  await saveKeyFileCopy();
+}
+async function saveKeyFileCopy() {
+  for (;;) {
+    const p = await pickNewKeyFilePath("lockDown copy.ldkey");
+    if (!p) return;
+    try { await invoke("save_key_file_copy", { path: p }); toast("Key file copy saved."); return; }
+    catch (e) { if (!(await ask(errText(e) + " Try another place?", { title: "Key file copy" }))) return; }
+  }
+}
+
+$("pw1").addEventListener("input", () => { if (mode === "create") showStrength($("pw1").value); });
 // Creating: Enter in the first box moves on to the confirm box instead of submitting half a form.
 $("pw1").addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && !st.exists && !$("pw2").value) { e.preventDefault(); $("pw2").focus(); }
+  if (e.key === "Enter" && mode === "create" && !$("pw2").value) { e.preventDefault(); $("pw2").focus(); }
 });
 $("lockForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   const pw = $("pw1").value, btn = $("lockBtn");
   $("lockErr").textContent = "";
   if (!pw) return ($("lockErr").textContent = "Type your master password first.");
-  if (!st.exists) {
+  if (mode === "create") {
     if (pw.length < 10) return ($("lockErr").textContent = "Use at least 10 characters.");
     if (!$("pw2").value) { $("pw2").focus(); return ($("lockErr").textContent = "Type the password again in the second box to confirm it."); }
     if (pw !== $("pw2").value) { $("pw2").select(); return ($("lockErr").textContent = "The two passwords don't match. Type them again."); }
     if (strength(pw) < 50 && !(await ask("This password is weak and could be guessed. Use it anyway?", { title: "Weak password" }))) return;
   }
+  if (mode === "unlock" && !keyFilePath) return ($("lockErr").textContent = "Insert the USB stick with your key file, or browse to it.");
+  let kfPath = keyFilePath;
+  if (mode !== "unlock") {
+    kfPath = await keyFileStep();
+    if (!kfPath) return;
+  }
   btn.disabled = true;
-  $("unlocking").textContent = st.exists ? "welcome" : "setting up";
+  $("unlocking").textContent = mode === "create" ? "setting up" : "welcome";
   unlockingView(true);
   try {
-    await invoke(st.exists ? "unlock" : "create_vault", { password: pw });
+    const cmd = { create: "create_vault", unlock: "unlock", upgrade: "upgrade_vault" }[mode];
+    await invoke(cmd, { password: pw, keyFilePath: kfPath });
     $("pw1").value = $("pw2").value = "";
+    const fresh = mode !== "unlock";
     await showVault();
+    if (fresh) await offerKeyFileCopy();
   } catch (err) {
     unlockingView(false);
     $("lockErr").textContent = errText(err);
@@ -339,7 +425,7 @@ function askPassword(titleText, hint, twice) {
 
 async function doExport() {
   const pw = await askPassword("Export password",
-    "The export file is encrypted exactly like your vault. Choose the password you'll type on the other device (it can be your master password).", true);
+    "The export is sealed exactly like your vault, key file included. The other device needs this file, the password you choose now, and a copy of your key file.", true);
   if (!pw) return;
   const name = `lockdown-${new Date().toISOString().slice(0, 10)}.lockdown`;
   const path = await T.dialog.save({ defaultPath: name, filters: st.mobile ? undefined : [{ name: "lockDown export", extensions: ["lockdown"] }] });
@@ -355,7 +441,7 @@ async function doExport() {
 async function doImport() {
   const path = await T.dialog.open({ multiple: false, directory: false, filters: st.mobile ? undefined : [{ name: "lockDown export", extensions: ["lockdown"] }] });
   if (!path) return;
-  const pw = await askPassword("Password for this file", "The password that was chosen when the file was exported.", false);
+  const pw = await askPassword("Password for this file", "The password chosen when the file was exported. A Paranoid export also needs your key file, which this vault already has.", false);
   if (!pw) return;
   toast("Decrypting…", 10000);
   try {
@@ -379,15 +465,18 @@ $("tpExport").addEventListener("click", (e) => { e.preventDefault(); doExport();
 $("tpImport").addEventListener("click", (e) => { e.preventDefault(); doImport(); });
 $("tpPassword").addEventListener("click", (e) => { e.preventDefault(); doChangePassword(); });
 $("tpLock").addEventListener("click", (e) => { e.preventDefault(); lockNow(); });
+$("tpKeyCopy").addEventListener("click", (e) => { e.preventDefault(); saveKeyFileCopy(); });
 $("settingsBtn").addEventListener("click", () => modal("Tools",
   h("div", { class: "menu" },
     h("button", { onclick: () => { closeModal(); doExport(); } }, icon("export", 32), "Export to a file, for another device"),
     h("button", { onclick: () => { closeModal(); doImport(); } }, icon("import", 32), "Import a file"),
-    h("button", { onclick: () => { closeModal(); doChangePassword(); } }, icon("key", 32), "Change master password")),
+    h("button", { onclick: () => { closeModal(); doChangePassword(); } }, icon("key", 32), "Change master password"),
+    h("button", { onclick: () => { closeModal(); saveKeyFileCopy(); } }, icon("keyfile", 32), "Save a copy of the key file")),
   h("p", { class: "note", text:
-    "How your data is protected: your master password goes through Argon2id (1 GiB of memory on desktop, 256 MiB on phones), " +
-    "then everything is sealed twice, by XChaCha20-Poly1305 and AES-256-GCM-SIV, with separate keys. All symmetric, so " +
-    "quantum attacks on RSA and elliptic curves don't apply. Names, notes and sizes are hidden too." })));
+    "How your data is protected (Paranoid): your master password goes through Argon2id and scrypt, mixed with your key file, " +
+    "and every key is made twice, from SHA-2 and from SHA-3. Everything is then sealed in four layers of unrelated design, " +
+    "AES-256 (from a separate C library), XChaCha20, Serpent and Threefish-1024, each with its own key, plus a tamper check " +
+    "over the whole file. All symmetric, so quantum attacks on RSA and elliptic curves don't apply. Names, notes and sizes are hidden too." })));
 
 // ------------------------------------------------------------------ auto-lock
 async function lockNow() { clearTimeout(bumpIdle.t); await invoke("lock"); closeModal(); await showLock(); }

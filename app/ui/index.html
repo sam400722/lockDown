@@ -27,7 +27,7 @@
         <div class="wordmark">lock<b>Down</b><sup>PQ</sup></div>
       </div>
       <div class="bootBar" role="progressbar" aria-label="Starting"><i></i><i></i><i></i></div>
-      <div class="bootFoot"><span>Post-quantum password vault</span><span>Argon2id · XChaCha20-Poly1305 · AES-256-GCM-SIV</span></div>
+      <div class="bootFoot"><span>Post-quantum password vault</span><span>Argon2id + scrypt · AES-256 · XChaCha20 · Serpent · Threefish-1024</span></div>
     </section>
 
     <!-- Create / unlock: the welcome screen -->
@@ -49,6 +49,11 @@
               <div class="tileRow">
                 <input id="pw1" type="password" autocomplete="off" spellcheck="false">
                 <button id="lockBtn" type="submit" class="go" title="Unlock"><span data-icon="go" data-size="26"></span><span class="sr" id="lockBtnText">Unlock</span></button>
+              </div>
+              <div id="kfRow" class="kfRow hidden">
+                <span data-icon="keyfile" data-size="16"></span>
+                <span id="kfText"></span>
+                <span class="kfLinks"><a href="#" id="kfBrowse">Browse</a><a href="#" id="kfAgain">Look again</a></span>
               </div>
               <div id="strength" class="strength hidden"><progress max="100" value="0"></progress><span></span></div>
               <div id="pw2Row" class="hidden">
@@ -108,6 +113,7 @@
             <div class="tpHead">Security</div>
             <div class="tpBody">
               <a href="#" id="tpPassword"><span data-icon="key"></span>Change master password</a>
+              <a href="#" id="tpKeyCopy"><span data-icon="keyfile"></span>Save a copy of the key file</a>
               <a href="#" id="tpLock"><span data-icon="lock"></span>Lock now</a>
             </div>
           </div>

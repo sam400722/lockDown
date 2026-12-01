@@ -34,6 +34,24 @@ pub fn new_key_file() -> KeyFile {
     f
 }
 
+/// The key file on disk: a marker line, then the 32 secret bytes (50 bytes in all). The marker only lets the app
+/// say "that's not a lockDown key file" instead of "wrong key"; it isn't secret.
+pub const KEY_FILE_MAGIC: &[u8; 18] = b"lockDown key file\n";
+
+pub fn encode_key_file(f: &[u8; KEY_FILE_LEN]) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(KEY_FILE_MAGIC.len() + KEY_FILE_LEN));
+    out.extend_from_slice(KEY_FILE_MAGIC);
+    out.extend_from_slice(f);
+    out
+}
+
+pub fn decode_key_file(bytes: &[u8]) -> Result<KeyFile, Error> {
+    match bytes.strip_prefix(&KEY_FILE_MAGIC[..]) {
+        Some(rest) if rest.len() == KEY_FILE_LEN => Ok(Zeroizing::new(rest.try_into().unwrap())),
+        _ => Err(Error::Format("that isn't a lockDown key file")),
+    }
+}
+
 /// What the desktop app remembers to recognise the key file on a USB stick (PARANOID.md 7.2). One-way, and the key
 /// file is 256 random bits, so it can't be reversed or matched by guessing.
 pub fn key_file_fingerprint(f: &[u8; KEY_FILE_LEN]) -> [u8; 32] {
@@ -239,6 +257,18 @@ mod tests {
         for p in [ScryptParams::DESKTOP, ScryptParams::MOBILE, ScryptParams::TEST] {
             p.check().unwrap();
         }
+    }
+
+    #[test]
+    fn key_file_encodes_and_decodes_and_rejects_other_files() {
+        let f = new_key_file();
+        let bytes = encode_key_file(&f);
+        assert_eq!(bytes.len(), 50);
+        assert_eq!(*decode_key_file(&bytes).unwrap(), *f);
+        assert!(decode_key_file(&bytes[..49]).is_err());
+        assert!(decode_key_file(&[&bytes[..], b"x"].concat()).is_err());
+        assert!(decode_key_file(&f[..]).is_err(), "bare bytes without the marker");
+        assert!(decode_key_file(b"hello").is_err());
     }
 
     #[test]

@@ -323,3 +323,14 @@ fn exports_get_their_own_id_and_keys() {
     assert_eq!(e.items().len(), 2);
     assert_ne!(header_of(&file).0, header_of(&bytes).0, "fresh salts");
 }
+
+/// Not a test: writes a lockDown v0.1 vault for the desktop end-to-end test of the upgrade
+/// (tests/e2e_desktop.py runs it with `--ignored`). The app itself can't write this format.
+#[test]
+#[ignore]
+fn write_v1_fixture() {
+    let path = std::env::var("LOCKDOWN_V1_FIXTURE").expect("set LOCKDOWN_V1_FIXTURE");
+    let pw = std::env::var("LOCKDOWN_V1_PASSWORD").expect("set LOCKDOWN_V1_PASSWORD");
+    let data = VaultData { items: vec![login("Old Bank", "old-secret-pw")], vault_id: String::new(), generation: 3 };
+    std::fs::write(path, legacy::write_v1(&data, pw.as_bytes(), KdfParams::TEST)).unwrap();
+}

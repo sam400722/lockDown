@@ -70,6 +70,12 @@ button.go:hover { filter: brightness(1.12); }
 button.go:active { transform: translateY(1px); }
 button.go:disabled { opacity: .6; cursor: wait; }
 button.go:focus-visible { outline: 1px dotted #fff; outline-offset: 2px; }
+.kfRow { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; max-width: 280px; font-size: 11px; color: #fff; line-height: 1.4; }
+.kfRow #kfText { flex: 1 1 160px; min-width: 0; word-break: break-all; }
+.kfRow.missing #kfText { color: #ffe8a8; }
+.kfLinks { display: flex; gap: 12px; }
+.kfLinks a { color: #fff; }
+.kfLinks a:hover { color: #ffe8a8; }
 .strength { display: grid; gap: 4px; max-width: 220px; }
 .strength progress { width: 100%; height: 14px; }
 .strength span { font-size: 11px; color: #fff; }

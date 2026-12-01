@@ -32,7 +32,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub use crypto::KdfParams;
 use crypto::random_bytes;
-pub use paranoid::{key_file_fingerprint, new_key_file, KeyFile, ScryptParams, KEY_FILE_LEN};
+pub use paranoid::{decode_key_file, encode_key_file, key_file_fingerprint, new_key_file, KeyFile, ScryptParams, KEY_FILE_LEN};
 use paranoid::{KdfSettings, Roots};
 
 pub(crate) const MAGIC: &[u8; 8] = b"LOCKDOWN";
@@ -290,6 +290,11 @@ impl Vault {
 
     pub fn kdf(&self) -> Kdf {
         self.kdf
+    }
+
+    /// The key file this vault is bound to, for saving a second copy of it.
+    pub fn key_file(&self) -> &[u8; KEY_FILE_LEN] {
+        &self.key_file
     }
 
     /// Whether this vault came from an older file (v1, or without an id) and should be saved now.

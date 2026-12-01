@@ -1,7 +1,9 @@
-# Paranoid: specification (draft 6)
+# Paranoid: specification (draft 7)
 
-**Status: being built.** Done: key derivation (sections 3 and 4, `core/src/paranoid.rs`) and the seal with all
-four layers (section 6, `core/src/cascade.rs`). Not yet: the file format, the upgrade, the app. This is step 1 of the plan in
+**Status: built on desktop (v0.2.0).** Key derivation (sections 3 and 4, `core/src/paranoid.rs`), the seal
+(section 6, `core/src/cascade.rs`), format version 2 and the v0.1 upgrade (sections 5 and 7, `core/src/lib.rs`,
+`core/src/legacy.rs`), and the desktop's key-file handling (7.2, `app/src-tauri/src/lib.rs`). Not yet: Android, the
+full security write-up (8.2), LD-1. This is step 1 of the plan in
 [RESEARCH.md](RESEARCH.md#1-the-paranoid-protocol): fix the exact construction, and the argument for it, before
 writing code. It will change as it gets reviewed; every change is recorded at the bottom.
 
@@ -52,7 +54,7 @@ least 128-bit security remains).
 |---|---|---|
 | `pw` | Master password, typed | any (at least 10 characters) |
 | `F` | The **key file**: 32 random bytes made when Paranoid is turned on, the same file on every device. **Desktop:** kept wherever the user chooses (USB stick, etc.) and read at each unlock. **Android:** imported once with the file picker, then stored in app storage encrypted under a non-exportable Android Keystore key (StrongBox if present), so on the phone it is hardware-protected at rest. | 32 bytes |
-| `salt_a`, `salt_b`, `salt_f` | Random, stored in the header | 32 bytes each |
+| `salt_a`, `salt_b` | Random, stored in the header | 32 bytes each |
 
 Paranoid mode **requires** `F`, by decision (2026-11-30): nobody unlocks a Paranoid vault, or a Paranoid export,
 without the key file. Without a second factor, the KDF changes below would only make guessing slower; with it,
@@ -133,12 +135,15 @@ a **new `VK`** and re-encrypts everything (the rule added in commit `962da0b`).
            | sealed body (section 6, with the body keys)
 ```
 
+The key file on disk is the line `lockDown key file` and a newline, then the 32 secret bytes (50 bytes in all);
+the marker isn't secret and only lets the app say "that isn't a key file".
+
 Header JSON (every field authenticated, see 6.3):
 
 ```json
 { "mode": "paranoid", "layers": ["aes-256-gcm-siv", "xchacha20-poly1305", "serpent-256-ctr", "threefish-1024-ctr"],
   "ld1": false, "argon2": {"m_kib": 1048576, "t": 3, "p": 4}, "scrypt": {"log_n": 17, "r": 8, "p": 1},
-  "salt_a": "<b64>", "salt_b": "<b64>", "salt_f": "<b64>", "factor": "keyfile" }
+  "salt_a": "<b64>", "salt_b": "<b64>", "factor": "keyfile" }
 ```
 
 The reader accepts only the exact layer list above (plus LD-1 if `ld1` is true), and enforces minimums on every
@@ -346,6 +351,8 @@ v1 code stays untouched, and v1 files open exactly as before.
 ## Changes
 
 - **Draft 1** (2026-11-30): first complete draft.
+- **Draft 7** (2026-11-30): built on desktop (v0.2.0). `salt_f` dropped (it only served the hardware-born key
+  of draft 1); key file format written down (5). The header parser also refuses unknown fields.
 - **Draft 6** (2026-11-30): the seal is implemented. All four layers pass official vectors (RFC 8452 through
   AWS-LC; draft-irtf-cfrg-xchacha A.3.1; Serpent-256 and Threefish-1024 from Crypto++'s test data, the latter
   from Skein's golden KAT). Found while building: the `serpent` crate's nominal key size is 128 bits, so the

@@ -7,6 +7,11 @@ const ICONS = {
     <path d="M9 15v-4a7 7 0 0 1 14 0v4" fill="none" stroke="#4d5664" stroke-width="5"/><path d="M9 15v-4a7 7 0 0 1 14 0v4" fill="none" stroke="url(#gSh)" stroke-width="3"/>
     <rect x="5" y="14" width="22" height="16" rx="3" fill="url(#gLk)" stroke="#8a5a06"/><rect x="7" y="16" width="18" height="2" rx="1" fill="#fff6d6" opacity=".7"/>
     <path d="M16 20a2 2 0 0 1 1 3.7V26h-2v-2.3A2 2 0 0 1 16 20z" fill="#5b3b04"/></svg>`,
+  // the key file: a sheet with a key on it
+  keyfile: `<svg viewBox="0 0 32 32"><defs><linearGradient id="gKf" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fff0b0"/><stop offset="1" stop-color="#c99318"/></linearGradient></defs>
+    <path d="M5 2h14l7 7v21H5z" fill="#fff" stroke="#6b7486"/><path d="M19 2v7h7" fill="#e6e9ef" stroke="#6b7486" stroke-linejoin="round"/>
+    <circle cx="12" cy="17" r="4" fill="url(#gKf)" stroke="#7d5708"/><circle cx="11.2" cy="16.2" r="1.2" fill="#fff"/>
+    <path d="M15 19.5l6 6-1.5 1.5-1-1-1 1-1-1 .8-1-3.8-3.8z" fill="url(#gKf)" stroke="#7d5708" stroke-linejoin="round"/></svg>`,
   key: `<svg viewBox="0 0 32 32"><defs><linearGradient id="gKy" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fff0b0"/><stop offset=".5" stop-color="#e8b73a"/><stop offset="1" stop-color="#b07d12"/></linearGradient></defs>
     <circle cx="10" cy="11" r="7" fill="url(#gKy)" stroke="#7d5708"/><circle cx="8.5" cy="9.5" r="2.2" fill="#fff" stroke="#7d5708"/>
     <path d="M14.5 15.5l12 12-2.5 2.5-2-2-2 2-2-2 1.5-2-7.5-7.5z" fill="url(#gKy)" stroke="#7d5708" stroke-linejoin="round"/></svg>`,
