@@ -226,13 +226,16 @@ impl Vault {
         }
     }
 
-    /// New master password (and optionally new Argon2 settings). Re-wraps the vault key; items are untouched.
+    /// New master password (and optionally new Argon2 settings). Also replaces the vault key with a fresh random
+    /// one, so the next save re-encrypts everything under keys that have nothing to do with the old ones: someone
+    /// who ever got hold of the old vault key (or the old password) can't read anything saved after the change.
     pub fn change_password(&mut self, new_password: &[u8], kdf: KdfParams) -> Result<(), Error> {
         let mut salt = [0u8; 32];
         random_bytes(&mut salt);
         self.kek = subkey(&*derive_root(new_password, &salt, &kdf)?, b"key encryption key");
         self.salt = salt;
         self.kdf = kdf;
+        self.vault_key = random_key(); // the old key is wiped as it's dropped
         Ok(())
     }
 

@@ -237,3 +237,16 @@ fn exports_get_their_own_id() {
     assert_ne!(e.seen().vault_id, v.seen().vault_id);
     assert_eq!(e.items().len(), 2);
 }
+
+#[test]
+fn changing_the_password_replaces_the_vault_key() {
+    let (mut v, _) = sample();
+    let old_vault_key = v.vault_key.clone();
+    v.change_password(b"new password", T).unwrap();
+    let bytes = v.to_bytes();
+    // Someone holding the old vault key can't open the body saved after the change.
+    let f = parse(&bytes).unwrap();
+    assert!(open(&subkey(&old_vault_key, b"vault body"), f.body_aad, f.body).is_err());
+    // ...but the new password still opens everything.
+    assert_eq!(Vault::open(&bytes, b"new password").unwrap().items().len(), 2);
+}
