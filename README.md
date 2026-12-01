@@ -41,6 +41,11 @@ downgraded settings, export/import merging) and `python tests/e2e_desktop.py` (d
 | `app/ui/` | The interface (plain HTML/JS/CSS). |
 | `tests/` | End-to-end test of the desktop app. |
 
+## Run
+
+From Git Bash: `./start.sh` opens the desktop app (reloads when the interface changes), `./start.sh build` makes
+the Windows installer, `./start.sh test` runs every test.
+
 ## Build
 
 Needs Rust (stable, MSVC), the Tauri CLI 2, and for Android: JDK 21, Android SDK 36+ and NDK 30
