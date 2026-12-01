@@ -22,11 +22,11 @@ designers, keys and implementations. No single tool or breakthrough gets an atta
 | Layer 3 | Serpent-256 (32 rounds, Anderson–Biham–Knudsen) | A cryptanalytic break of any one or three of these |
 | Layer 4 | Threefish-1024 (large-block ARX, Schneier et al.) | ...and Grover's algorithm: a 1024-bit key keeps 512-bit strength |
 | Tamper check | Per-layer tags + KMAC/HMAC-SHA3-512 over the whole message | Forgery |
-| Second factor | Key file (desktop) / hardware-bound key (Android Keystore, StrongBox) | Password guessing |
+| Second factor | Key file, required, exports included; Android keeps it encrypted under Keystore (StrongBox) | Password guessing |
 | Experimental | **LD-1**, our own mixing layer, outermost | Research only: provably adds no weakness, provably adds no strength |
 
 **What we have to deliver**
-- [x] [`PARANOID.md`](PARANOID.md) (draft 1, 2026-11-30): an exact spec, with the rules for independent keys and nonces and the reasoning for the layer order.
+- [x] [`PARANOID.md`](PARANOID.md) (draft 2, 2026-11-30): an exact spec, with the rules for independent keys and nonces and the reasoning for the layer order.
   Maurer–Massey (1993) showed that in some models a cascade is only as strong as its *first* cipher, so order matters.
 - A written security argument: a reduction showing confidentiality holds if **any one** layer and either hash
   family holds (IND-CPA, independent keys). Chosen-ciphertext security doesn't automatically carry through

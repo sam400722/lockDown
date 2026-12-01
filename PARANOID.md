@@ -1,4 +1,4 @@
-# Paranoid: specification (draft 1)
+# Paranoid: specification (draft 2)
 
 **Status: design only. Nothing here is implemented yet.** This is step 1 of the plan in
 [RESEARCH.md](RESEARCH.md#1-the-paranoid-protocol): fix the exact construction, and the argument for it, before
@@ -8,7 +8,7 @@ writing code. It will change as it gets reviewed; every change is recorded at th
 
 **Claim.** To read or undetectably change a Paranoid vault file, an attacker who has the file must do one of:
 
-1. get the master password **and** the second factor (key file or hardware key), or
+1. get the master password **and** the key file, or
 2. break **every** encryption layer (four designs from different families and design teams), or
 3. break **both** hash families used for key derivation (SHA-2 and SHA-3) in a way that defeats them as
    pseudorandom functions, not merely by finding collisions.
@@ -46,15 +46,21 @@ least 128-bit security remains).
 | Input | Where it comes from | Size |
 |---|---|---|
 | `pw` | Master password, typed | any (at least 10 characters) |
-| `F` | **Desktop:** a key file: 32 random bytes made when Paranoid is turned on, kept wherever the user chooses (USB stick, etc.). **Android:** `HMAC-SHA256` computed *inside* Android Keystore (StrongBox if present) with a non-exportable key, over the header's `salt_f`; the key never leaves the hardware. | 32 bytes |
+| `F` | The **key file**: 32 random bytes made when Paranoid is turned on, the same file on every device. **Desktop:** kept wherever the user chooses (USB stick, etc.) and read at each unlock. **Android:** imported once with the file picker, then stored in app storage encrypted under a non-exportable Android Keystore key (StrongBox if present), so on the phone it is hardware-protected at rest. | 32 bytes |
 | `salt_a`, `salt_b`, `salt_f` | Random, stored in the header | 32 bytes each |
 
-Paranoid mode **requires** `F`. Without a second factor, the KDF changes below would only make guessing slower;
-with it, guessing the password alone gets an attacker nothing.
+Paranoid mode **requires** `F`, by decision (2026-11-30): nobody unlocks a Paranoid vault, or a Paranoid export,
+without the key file. Without a second factor, the KDF changes below would only make guessing slower; with it,
+guessing the password alone gets an attacker nothing.
 
-**Honest cost of `F`:** lose the key file (or the phone's Keystore key, e.g. after a factory reset) and the vault
-is gone for good, same as forgetting the password. Moving between devices therefore uses exports (section 7.3),
-which can't depend on one device's hardware key.
+**Why one portable key file rather than a key born in the phone's hardware:** a hardware-generated key can never
+leave the phone; that is the point of it. Since exports also require the key (7.3), the factor has to be a file
+that can exist on every device. Android still gets hardware protection, by keeping the file encrypted under a
+Keystore key.
+
+**Honest cost of `F`:** lose every copy of the key file and the vault and its exports are gone for good, the same
+as forgetting the password. The app tells the user to keep a second copy somewhere safe and separate from the
+vault (it can't make that copy for them without defeating the point).
 
 ## 4. Key derivation
 
@@ -126,7 +132,7 @@ Header JSON (every field authenticated, see 6.3):
 ```json
 { "mode": "paranoid", "layers": ["aes-256-gcm-siv", "xchacha20-poly1305", "serpent-256-ctr", "threefish-1024-ctr"],
   "ld1": false, "argon2": {"m_kib": 1048576, "t": 3, "p": 4}, "scrypt": {"log_n": 17, "r": 8, "p": 1},
-  "salt_a": "<b64>", "salt_b": "<b64>", "salt_f": "<b64>", "factor": "keyfile" | "android-keystore" }
+  "salt_a": "<b64>", "salt_b": "<b64>", "salt_f": "<b64>", "factor": "keyfile" }
 ```
 
 The reader accepts only the exact layer list above (plus LD-1 if `ld1` is true), and enforces minimums on every
@@ -142,7 +148,7 @@ The same construction seals the vault key (with the KEK keys) and the body (with
 
 | # | Layer | Family / designers | Nonce | Adds |
 |---|---|---|---|---|
-| 1 | AES-256-GCM-SIV | SPN; Daemen–Rijmen; mode by Gueron–Langley–Lindell | 12 B random | 16 B tag |
+| 1 | AES-256-GCM-SIV, from **AWS-LC** (C) | SPN; Daemen–Rijmen; mode by Gueron–Langley–Lindell | 12 B random | 16 B tag |
 | 2 | XChaCha20-Poly1305 | ARX; Bernstein | 24 B random | 16 B tag |
 | 3 | Serpent-256 in CTR mode | SPN, 32 rounds; Anderson–Biham–Knudsen | 16 B random IV | none |
 | 4 | Threefish-1024 in CTR mode | large-block tweakable ARX; Schneier, Ferguson et al. | 16 B random, used as the tweak | none |
@@ -197,10 +203,12 @@ holding the file couldn't learn by trying a password themselves.
 1. **Turning Paranoid on** (Tools): asks for the master password, creates the key file (desktop: a save dialog;
    Android: a Keystore key), re-encrypts the vault as version 2, keeps the v1 file only until the v2 file has been
    written and re-opened successfully, then deletes it.
-2. **Unlocking** asks for the password and, on desktop, for the key file (its location can be remembered; the
-   *location*, never the contents).
-3. **Exports** are sealed with the same layers and KDFs but **without** `F` (password only, `"factor": "none"`), so
-   another device can import them. The export dialog says so plainly: an export is protected by its password alone.
+2. **Unlocking** asks for the password, and on desktop for the key file (its location can be remembered; the
+   *location*, never the contents). On Android the stored, Keystore-encrypted copy is used.
+3. **Exports** are sealed exactly like the vault: same layers, same KDFs, and the **same key file** (decided
+   2026-11-30). Importing on another device needs the export password and the key file, so the key file must be
+   copied to that device too (for example on the same USB stick). Each export still has its own random vault key
+   and salts.
 4. Rollback protection, the `.bak` handling and the auto-lock work as in v1.
 
 ## 8. Security argument (sketch; the full write-up is a deliverable)
@@ -263,13 +271,22 @@ are. Until then, `"ld1": true` is rejected by release builds.
 
 ## 11. Implementation plan
 
-**Crates.** `aes-gcm-siv`, `chacha20poly1305`, `serpent`, `threefish`, `ctr`, `scrypt`, `argon2`, `sha2`, `sha3`,
-`hmac`, `hkdf` (all current releases checked 2026-11-30) and `subtle`.
+**Libraries (decided 2026-11-30): as few as possible, but not all from one team.**
 
-**Honest weakness:** every one of these except `subtle` comes from the RustCrypto project. The *designs* are
-unrelated, but one organisation's code review, build pipeline and coding habits sit under all of them. Mitigations
-to evaluate: take one layer from an independent implementation (e.g. AES from `aws-lc-rs`), and check every layer
-against official test vectors so a shared bug can't hide.
+- **Layer 1 (AES-256-GCM-SIV): `aws-lc-rs`**, Amazon's Rust bindings to AWS-LC, a C library built from Google's
+  BoringSSL. Independent code from a different team, in a different language; among the most fuzzed cryptography
+  code in use, with a FIPS 140-3 validated module. It is the layer touching the plaintext, so it's the one most
+  worth making independent.
+- **Everything else from RustCrypto:** `chacha20poly1305`, `serpent`, `threefish`, `ctr`, `scrypt`, `argon2`,
+  `sha2`, `sha3`, `hmac`, `hkdf` (current releases checked 2026-11-30), plus `subtle`.
+
+So a bug or compromise in either team's code can reach at most part of the cascade, and every layer is still
+checked against official test vectors. **Cost:** AWS-LC is C, not memory-safe Rust; it is one of the most tested C
+codebases there is, which limits that risk without removing it. Building it needs CMake and NASM on Windows (both
+already installed here) and the Android NDK (also installed). v1's layer 1 (RustCrypto AES-GCM-SIV) stays as is.
+
+Botan (C++) was considered for Serpent: its Rust bindings are little used, it is harder to build for Android, and
+it only has Threefish-512, so it wasn't chosen.
 
 **Code shape.** A new `core/src/paranoid.rs`, with one function per layer and no shared state between them. The
 v1 code stays untouched, and v1 files open exactly as before.
@@ -294,10 +311,13 @@ v1 code stays untouched, and v1 files open exactly as before.
    separately, at 16 to 64 more bytes per layer).
 3. Threefish-1024 in CTR mode with the nonce as the tweak: confirm against the crate's API and the Threefish
    specification's guidance on tweak use.
-4. The Android factor: StrongBox availability varies by phone; decide the fallback (TEE-backed Keystore) and how
-   to tell the user which one they got.
-5. Whether exports should optionally carry the second factor (only for moving between devices that share it).
+4. Android: StrongBox availability varies by phone; the fallback is TEE-backed Keystore, and the app should say
+   which one protects the stored key file.
+5. Confirm `aws-lc-rs`'s AES-256-GCM-SIV builds for Android (aarch64) with our NDK, and measure the APK size it adds.
 
 ## Changes
 
 - **Draft 1** (2026-11-30): first complete draft.
+- **Draft 2** (2026-11-30): decisions. The key file is required everywhere, exports included, so the factor is one
+  portable file (Android keeps it encrypted under Keystore) instead of a hardware-born key. Layer 1 comes from
+  AWS-LC (C) for implementation diversity; everything else stays RustCrypto.
