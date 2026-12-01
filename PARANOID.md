@@ -1,4 +1,4 @@
-# Paranoid: specification (draft 2)
+# Paranoid: specification (draft 3)
 
 **Status: design only. Nothing here is implemented yet.** This is step 1 of the plan in
 [RESEARCH.md](RESEARCH.md#1-the-paranoid-protocol): fix the exact construction, and the argument for it, before
@@ -40,6 +40,10 @@ least 128-bit security remains).
    file" or "the file was changed or damaged". Comparisons are constant-time.
 6. **Everything is authenticated.** The header, including every parameter, is bound into every seal, so the file
    can't be downgraded (to fewer layers or weaker settings) without detection.
+7. **One mode, always on** (decided 2026-11-30). Paranoid and the key file are not options: every vault and every
+   export the app writes is Paranoid. There is no switch to turn it off, no setting for fewer layers, and no code
+   that writes the old format. Less code means fewer bugs, and with nothing weaker to fall back to, there's nothing
+   for an attacker to downgrade a user to, or to talk them into.
 
 ## 3. Inputs
 
@@ -137,8 +141,10 @@ Header JSON (every field authenticated, see 6.3):
 
 The reader accepts only the exact layer list above (plus LD-1 if `ld1` is true), and enforces minimums on every
 KDF parameter as v1 does, so an attacker can't rewrite the header to ask for fewer layers or cheap settings. The
-seals would fail anyway, but the check refuses the file before any expensive work. Version 1 files keep opening
-with the v1 code. A vault is switched to Paranoid by re-encrypting it, never by editing it in place.
+seals would fail anyway, but the check refuses the file before any expensive work.
+
+**Version 1 is read-only.** The v1 reader stays only to upgrade existing vaults and to import old exports (7.4);
+the v1 writer is deleted. A vault becomes version 2 by being re-encrypted, never by editing it in place.
 
 ## 6. The seal
 
@@ -200,16 +206,23 @@ holding the file couldn't learn by trying a password themselves.
 
 ## 7. Behaviour in the app
 
-1. **Turning Paranoid on** (Tools): asks for the master password, creates the key file (desktop: a save dialog;
-   Android: a Keystore key), re-encrypts the vault as version 2, keeps the v1 file only until the v2 file has been
-   written and re-opened successfully, then deletes it.
+1. **Creating a vault** (first start): the master password twice, then the key file. The app makes 32 random bytes
+   and **won't finish until the key file is saved** somewhere the user picks: desktop through a save dialog
+   (refusing a folder inside the app's own data, where it would sit next to the vault), Android through the share
+   or save sheet, after which the phone keeps its Keystore-encrypted copy. It then offers to save a second copy and
+   explains plainly that losing every copy loses the vault.
 2. **Unlocking** asks for the password, and on desktop for the key file (its location can be remembered; the
    *location*, never the contents). On Android the stored, Keystore-encrypted copy is used.
 3. **Exports** are sealed exactly like the vault: same layers, same KDFs, and the **same key file** (decided
    2026-11-30). Importing on another device needs the export password and the key file, so the key file must be
    copied to that device too (for example on the same USB stick). Each export still has its own random vault key
    and salts.
-4. Rollback protection, the `.bak` handling and the auto-lock work as in v1.
+4. **Upgrading a v1 vault** (anyone who used v0.1): on the first unlock with the new version, the app asks for the
+   master password as usual, then runs the same key-file step as creation, which can't be skipped. It re-encrypts
+   the vault as version 2, re-opens it to check, and only then deletes the v1 file and replaces the `.bak`, so no
+   copy that opens without the key file is left behind. Old v1 exports can still be imported; everything written
+   afterwards is version 2.
+5. Rollback protection, the `.bak` handling and the auto-lock work as in v1.
 
 ## 8. Security argument (sketch; the full write-up is a deliverable)
 
@@ -255,7 +268,7 @@ machine. The password and the key file remain the practical targets.
 
 | | v1 today | Paranoid target |
 |---|---|---|
-| Unlock time, desktop | 1.2 s (Argon2id) | at most 3 s (Argon2id plus scrypt, N chosen to fit) |
+| Unlock time, desktop (every unlock, since Paranoid is always on) | 1.2 s (Argon2id) | at most 3 s (Argon2id plus scrypt, N chosen to fit) |
 | Unlock time, phone | 0.4 s (measured on this PC's preset) | at most 2 s, to measure on a real phone |
 | Size added per seal | 100 bytes | 196 bytes (commit 32, four nonces 68, two tags 32, mac 64) |
 | Peak memory while unlocking | 1 GiB | 1 GiB (the two KDFs run one after another, so memory doesn't add up) |
@@ -318,6 +331,8 @@ v1 code stays untouched, and v1 files open exactly as before.
 ## Changes
 
 - **Draft 1** (2026-11-30): first complete draft.
+- **Draft 3** (2026-11-30): Paranoid and the key file are always on: no switch, no v1 writer; creation requires
+  saving the key file; v1 vaults are upgraded on first unlock (7.4).
 - **Draft 2** (2026-11-30): decisions. The key file is required everywhere, exports included, so the factor is one
   portable file (Android keeps it encrypted under Keystore) instead of a hardware-born key. Layer 1 comes from
   AWS-LC (C) for implementation diversity; everything else stays RustCrypto.

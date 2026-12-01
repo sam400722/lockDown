@@ -27,8 +27,9 @@ Controls come from [XP.css](https://github.com/botoxparty/XP.css) (MIT, vendored
 license); the icons are drawn for lockDown. The redesign followed the checks in
 [unslop](https://github.com/heydamir/unslop) by Damir Sokolovsky (CC BY 4.0): no emoji, one spacing grid, plain copy.
 
-**Next: Paranoid mode**, a four-layer cascade (AES-256, XChaCha20, Serpent, Threefish-1024) with Argon2id plus
-scrypt and a required key file. Designed, not built yet: see [PARANOID.md](PARANOID.md).
+**Next: Paranoid**, always on for every vault and export: a four-layer cascade (AES-256, XChaCha20, Serpent,
+Threefish-1024) with Argon2id plus scrypt and a required key file. Designed, not built yet: see
+[PARANOID.md](PARANOID.md).
 
 ## Known weaknesses (being worked on, see [RESEARCH.md](RESEARCH.md))
 
