@@ -120,6 +120,8 @@ async function showLock() {
   const creating = !st.exists;
   setTitle(creating ? "New vault" : "Locked");
   $("pw2Row").classList.toggle("hidden", !creating);
+  // The arrow sits beside the last box to fill in: the confirm box when creating, so the form reads as two steps.
+  (creating ? $("pw2Line") : $("pw1").parentElement).append($("lockBtn"));
   $("strength").classList.toggle("hidden", !creating);
   $("tileName").textContent = creating ? "New vault" : "My vault";
   $("pw1Label").textContent = creating ? "Choose a master password" : "Type your master password";
@@ -132,6 +134,10 @@ async function showLock() {
   $("pw1").focus();
 }
 $("pw1").addEventListener("input", () => { if (!st.exists) showStrength($("pw1").value); });
+// Creating: Enter in the first box moves on to the confirm box instead of submitting half a form.
+$("pw1").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !st.exists && !$("pw2").value) { e.preventDefault(); $("pw2").focus(); }
+});
 $("lockForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   const pw = $("pw1").value, btn = $("lockBtn");
@@ -139,7 +145,8 @@ $("lockForm").addEventListener("submit", async (e) => {
   if (!pw) return ($("lockErr").textContent = "Type your master password first.");
   if (!st.exists) {
     if (pw.length < 10) return ($("lockErr").textContent = "Use at least 10 characters.");
-    if (pw !== $("pw2").value) return ($("lockErr").textContent = "The two passwords don't match.");
+    if (!$("pw2").value) { $("pw2").focus(); return ($("lockErr").textContent = "Type the password again in the second box to confirm it."); }
+    if (pw !== $("pw2").value) { $("pw2").select(); return ($("lockErr").textContent = "The two passwords don't match. Type them again."); }
     if (strength(pw) < 50 && !(await ask("This password is weak and could be guessed. Use it anyway?", { title: "Weak password" }))) return;
   }
   btn.disabled = true;

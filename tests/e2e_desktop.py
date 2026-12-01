@@ -25,6 +25,15 @@ try:
         page = b.contexts[0].pages[0]
         page.wait_for_selector("#lockBtn:has-text('Create vault')")
         page.screenshot(path=os.path.join(SCR, "ld_1_create.png"))
+        # Creating asks for the master password twice
+        check(page.is_visible("#pw2"), "creating shows a second box to confirm the master password")
+        check(page.evaluate("document.getElementById('lockBtn').parentElement.id") == "pw2Line", "the go arrow sits beside the confirm box")
+        page.fill("#pw1", MASTER); page.press("#pw1", "Enter")
+        check(page.evaluate("document.activeElement.id") == "pw2", "Enter in the first box moves to the confirm box")
+        page.click("#lockBtn"); page.wait_for_selector("#lockErr:has-text('second box to confirm')")
+        check(True, "submitting without the confirmation is refused")
+        page.fill("#pw2", MASTER + "x"); page.click("#lockBtn"); page.wait_for_selector("#lockErr:has-text(\"don't match\")")
+        check(True, "a confirmation that doesn't match is refused")
         page.fill("#pw1", MASTER); page.fill("#pw2", MASTER)
         t = time.time(); page.click("#lockBtn")
         page.wait_for_selector("#vaultScreen:not(.hidden)", timeout=30000)

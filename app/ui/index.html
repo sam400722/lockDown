@@ -50,11 +50,11 @@
                 <input id="pw1" type="password" autocomplete="off" spellcheck="false">
                 <button id="lockBtn" type="submit" class="go" title="Unlock"><span data-icon="go" data-size="26"></span><span class="sr" id="lockBtnText">Unlock</span></button>
               </div>
-              <div id="pw2Row" class="hidden">
-                <label class="tileLabel" for="pw2">Type it again</label>
-                <input id="pw2" type="password" autocomplete="off" spellcheck="false">
-              </div>
               <div id="strength" class="strength hidden"><progress max="100" value="0"></progress><span></span></div>
+              <div id="pw2Row" class="hidden">
+                <label class="tileLabel" for="pw2">Type it again to confirm</label>
+                <div class="tileRow" id="pw2Line"><input id="pw2" type="password" autocomplete="off" spellcheck="false"></div>
+              </div>
               <p id="lockErr" class="balloon" role="alert"></p>
             </div>
           </form>
