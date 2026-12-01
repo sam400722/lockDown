@@ -1,4 +1,4 @@
-# Paranoid: specification (draft 3)
+# Paranoid: specification (draft 4)
 
 **Status: design only. Nothing here is implemented yet.** This is step 1 of the plan in
 [RESEARCH.md](RESEARCH.md#1-the-paranoid-protocol): fix the exact construction, and the argument for it, before
@@ -211,8 +211,19 @@ holding the file couldn't learn by trying a password themselves.
    (refusing a folder inside the app's own data, where it would sit next to the vault), Android through the share
    or save sheet, after which the phone keeps its Keystore-encrypted copy. It then offers to save a second copy and
    explains plainly that losing every copy loses the vault.
-2. **Unlocking** asks for the password, and on desktop for the key file (its location can be remembered; the
-   *location*, never the contents). On Android the stored, Keystore-encrypted copy is used.
+2. **Unlocking** asks for the password; the key file is found like this (decided 2026-11-30):
+   - **Desktop, remembered path.** The key file is saved as `*.ldkey`. The app stores, in `keyfile.json` next to its
+     settings (not in the vault), the file's path and a fingerprint `SHA3-256("lockDown key file id" || F)`, never
+     the contents. At unlock it reads the remembered path.
+   - **Desktop, scan.** If the file isn't there (USB stick not plugged in, a new drive letter), it checks `*.ldkey`
+     files in the top folder of every removable drive and uses the one whose fingerprint matches, then updates the
+     remembered path. The fingerprint can't be reversed or matched by guessing: `F` is 256 random bits.
+   - **Otherwise** the welcome screen asks to insert the drive or browse to the file, and accepts it dropped on the
+     window.
+   - **Android:** the imported, Keystore-encrypted copy in app storage; nothing to find.
+   - A wrong or missing key file gives the same message as a wrong password ("wrong password or key file").
+   - **Privacy trade-off, accepted:** someone with access to the PC can read *where* the key file lives, not its
+     contents. Keeping the key on a removable drive that isn't left plugged in makes that worth little.
 3. **Exports** are sealed exactly like the vault: same layers, same KDFs, and the **same key file** (decided
    2026-11-30). Importing on another device needs the export password and the key file, so the key file must be
    copied to that device too (for example on the same USB stick). Each export still has its own random vault key
@@ -331,6 +342,8 @@ v1 code stays untouched, and v1 files open exactly as before.
 ## Changes
 
 - **Draft 1** (2026-11-30): first complete draft.
+- **Draft 4** (2026-11-30): how the desktop finds the key file: remembered path, then a fingerprint scan of
+  removable drives, then browse or drop (7.2).
 - **Draft 3** (2026-11-30): Paranoid and the key file are always on: no switch, no v1 writer; creation requires
   saving the key file; v1 vaults are upgraded on first unlock (7.4).
 - **Draft 2** (2026-11-30): decisions. The key file is required everywhere, exports included, so the factor is one
