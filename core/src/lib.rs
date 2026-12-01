@@ -20,6 +20,7 @@
 
 pub mod crypto;
 pub mod paranoid;
+pub mod cascade;
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};

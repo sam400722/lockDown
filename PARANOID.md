@@ -1,6 +1,7 @@
-# Paranoid: specification (draft 5)
+# Paranoid: specification (draft 6)
 
-**Status: being built.** Done: key derivation (sections 3 and 4), in `core/src/paranoid.rs`. Not yet: the layers, the file format, the app. This is step 1 of the plan in
+**Status: being built.** Done: key derivation (sections 3 and 4, `core/src/paranoid.rs`) and the seal with all
+four layers (section 6, `core/src/cascade.rs`). Not yet: the file format, the upgrade, the app. This is step 1 of the plan in
 [RESEARCH.md](RESEARCH.md#1-the-paranoid-protocol): fix the exact construction, and the argument for it, before
 writing code. It will change as it gets reviewed; every change is recorded at the bottom.
 
@@ -285,7 +286,8 @@ machine. The password and the key file remain the practical targets.
 | Size added per seal | 100 bytes | 196 bytes (commit 32, four nonces 68, two tags 32, mac 64) |
 | Peak memory while unlocking | 1 GiB | 1 GiB (the two KDFs run one after another, so memory doesn't add up) |
 
-Encrypting the body through four layers costs microseconds for a vault of a few hundred items; the KDFs dominate.
+Sealing and opening through all four layers, measured: 0.13 ms for a 4 KiB body, 1.7 ms for 64 KiB, 26 ms for
+1 MiB. Unlocking is dominated by the KDFs.
 
 ## 10. LD-1
 
@@ -344,6 +346,10 @@ v1 code stays untouched, and v1 files open exactly as before.
 ## Changes
 
 - **Draft 1** (2026-11-30): first complete draft.
+- **Draft 6** (2026-11-30): the seal is implemented. All four layers pass official vectors (RFC 8452 through
+  AWS-LC; draft-irtf-cfrg-xchacha A.3.1; Serpent-256 and Threefish-1024 from Crypto++'s test data, the latter
+  from Skein's golden KAT). Found while building: the `serpent` crate's nominal key size is 128 bits, so the
+  256-bit key goes in through `new_from_slice`, and a test checks that every key byte counts. Seal timings (9).
 - **Draft 5** (2026-11-30): measured scrypt settings (4.1, 9); how the vault key's halves become roots (4.3).
   Key derivation implemented in `core/src/paranoid.rs`.
 - **Draft 4** (2026-11-30): how the desktop finds the key file: remembered path, then a fingerprint scan of
