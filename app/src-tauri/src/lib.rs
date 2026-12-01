@@ -3,11 +3,11 @@
 //! the user asks to see or edit it. Copying a secret goes straight from Rust to the clipboard and is cleared
 //! again after 30 seconds.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use base64::Engine as _;
-use lockdown_core::{generate_password, Field, Item, KdfParams, MergeReport, Vault};
+use lockdown_core::{generate_password, Field, Item, KdfParams, MergeReport, Seen, Vault};
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_clipboard_manager::ClipboardExt;
@@ -43,15 +43,43 @@ async fn blocking<T: Send + 'static>(app: AppHandle, f: impl FnOnce(&AppState) -
     tauri::async_runtime::spawn_blocking(move || f(&app.state::<AppState>())).await.map_err(err)?
 }
 
-/// Writes the vault safely: to a temporary file first, keeping the previous version as `.bak`, so a crash or
-/// full disk mid-write can never leave you with a broken vault.
-fn save(path: &PathBuf, v: &Vault) -> Res<()> {
+fn bak_path(path: &Path) -> PathBuf {
+    path.with_extension("lockdown.bak")
+}
+
+/// Where this device remembers the newest save of its vault it has seen, for the rollback check.
+fn seen_path(path: &Path) -> PathBuf {
+    path.with_extension("seen")
+}
+
+fn read_seen(path: &Path) -> Option<Seen> {
+    serde_json::from_slice(&std::fs::read(seen_path(path)).ok()?).ok()
+}
+
+fn write_seen(path: &Path, v: &Vault) -> Res<()> {
+    std::fs::write(seen_path(path), serde_json::to_vec(&v.seen()).map_err(err)?).map_err(err)
+}
+
+/// Writes the next version of the vault safely: to a temporary file first, keeping the previous version as
+/// `.bak`, so a crash or full disk mid-write can never leave you with a broken vault. Then records the new save
+/// number for the rollback check.
+fn save(path: &Path, v: &mut Vault) -> Res<()> {
     let tmp = path.with_extension("lockdown.tmp");
-    std::fs::write(&tmp, v.to_bytes()).map_err(err)?;
+    std::fs::write(&tmp, v.next_bytes()).map_err(err)?;
     if path.exists() {
-        std::fs::copy(path, path.with_extension("lockdown.bak")).map_err(err)?;
+        std::fs::copy(path, bak_path(path)).map_err(err)?;
     }
-    std::fs::rename(&tmp, path).map_err(err)
+    std::fs::rename(&tmp, path).map_err(err)?;
+    write_seen(path, v)
+}
+
+/// After a password change the backup would still be the old file, which opens with the OLD password. This
+/// replaces it with a copy of the new file, so no file on disk opens with the old password any more.
+/// (Honest limit: SSDs and file systems can keep old blocks around; overwriting a file doesn't erase them.)
+fn save_after_password_change(path: &Path, v: &mut Vault) -> Res<()> {
+    save(path, v)?;
+    std::fs::copy(path, bak_path(path)).map_err(err)?;
+    Ok(())
 }
 
 fn with_vault<T>(s: &AppState, f: impl FnOnce(&mut Vault) -> Res<T>) -> Res<T> {
@@ -85,8 +113,8 @@ async fn create_vault(app: AppHandle, password: String) -> Res<()> {
         if s.path.exists() {
             return Err("a vault already exists".into());
         }
-        let v = Vault::create(password.as_bytes(), kdf()).map_err(err)?;
-        save(&s.path, &v)?;
+        let mut v = Vault::create(password.as_bytes(), kdf()).map_err(err)?;
+        save(&s.path, &mut v)?;
         *s.vault.lock().map_err(err)? = Some(v);
         Ok(())
     })
@@ -98,7 +126,13 @@ async fn unlock(app: AppHandle, password: String) -> Res<()> {
     let password = Zeroizing::new(password);
     blocking(app, move |s| {
         let bytes = std::fs::read(&s.path).map_err(err)?;
-        let v = Vault::open(&bytes, password.as_bytes()).map_err(err)?;
+        let mut v = Vault::open(&bytes, password.as_bytes()).map_err(err)?;
+        v.check_rollback(read_seen(&s.path).as_ref()).map_err(err)?;
+        if v.needs_save() {
+            save(&s.path, &mut v)?; // a vault from v0.1.1 or older: record its new id
+        } else {
+            write_seen(&s.path, &v)?;
+        }
         *s.vault.lock().map_err(err)? = Some(v);
         Ok(())
     })
@@ -121,7 +155,7 @@ async fn change_password(app: AppHandle, current: String, new: String) -> Res<()
         Vault::open(&bytes, current.as_bytes()).map_err(|_| "the current password is wrong".to_string())?;
         with_vault(s, |v| {
             v.change_password(new.as_bytes(), kdf()).map_err(err)?;
-            save(&s.path, v)
+            save_after_password_change(&s.path, v)
         })
     })
     .await
@@ -277,4 +311,51 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running lockDown");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("lockdown-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn no_file_opens_with_the_old_password_after_a_change() {
+        let dir = temp_dir("bak");
+        let path = dir.join("vault.lockdown");
+        let mut v = Vault::create(b"old password", KdfParams::TEST).unwrap();
+        save(&path, &mut v).unwrap();
+        save(&path, &mut v).unwrap(); // now a .bak exists, under the old password
+        assert!(Vault::open(&std::fs::read(bak_path(&path)).unwrap(), b"old password").is_ok());
+
+        v.change_password(b"new password", KdfParams::TEST).unwrap();
+        save_after_password_change(&path, &mut v).unwrap();
+        for f in [path.clone(), bak_path(&path)] {
+            let bytes = std::fs::read(&f).unwrap();
+            assert!(Vault::open(&bytes, b"old password").is_err(), "{f:?} still opens with the old password");
+            assert!(Vault::open(&bytes, b"new password").is_ok());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn putting_back_an_old_vault_file_is_refused() {
+        let dir = temp_dir("rollback");
+        let path = dir.join("vault.lockdown");
+        let mut v = Vault::create(b"pw", KdfParams::TEST).unwrap();
+        save(&path, &mut v).unwrap();
+        let old = std::fs::read(&path).unwrap();
+        save(&path, &mut v).unwrap();
+        std::fs::write(&path, &old).unwrap(); // the attacker's swap
+
+        let back = Vault::open(&std::fs::read(&path).unwrap(), b"pw").unwrap();
+        let e = back.check_rollback(read_seen(&path).as_ref()).unwrap_err();
+        assert!(e.to_string().contains("older than the one last opened"), "{e}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

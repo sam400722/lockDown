@@ -12,9 +12,11 @@ vault security. **Experimental: not audited, don't trust it with anything you ca
   (newest edit wins, deletions carry over).
 - Secrets aren't sent to the page until revealed. Copying goes straight from Rust to the clipboard, which is
   cleared after 30 s. Auto-lock after 5 min idle or 1 min in the background. Android blocks screenshots.
-- No network code. Everything stays on the device.
+- No network code. Everything stays on the device. The Android app doesn't even ask for internet access, and is
+  excluded from cloud backup and device-to-device transfer.
+- Refuses an older copy of the vault file put back in place of the current one (save counter sealed in the vault).
 
-Tests: `cargo test --release -p lockdown-core` (13 attack tests: wrong keys, every flipped byte, truncation,
+Tests: `cargo test --release -p lockdown-core` (16 attack tests: wrong keys, every flipped byte, truncation,
 downgraded settings, export/import merging) and `python tests/e2e_desktop.py` (drives the real desktop window).
 
 ## Known weaknesses (being worked on, see [RESEARCH.md](RESEARCH.md))
@@ -23,8 +25,10 @@ downgraded settings, export/import merging) and `python tests/e2e_desktop.py` (d
   so they can stay in memory until garbage collection, or longer. Wiping (zeroize) only covers the Rust side.
 - **The whole vault is decrypted in memory while unlocked**, not one field at a time.
 - **No keylogger defense**: the master password is typed on a normal keyboard.
-- **The `.bak` backup still opens with the old master password** after a password change.
-- **No rollback protection**: an older copy of the vault file opens normally.
+- **Rollback protection is local only**: an old copy of the vault file is refused, but the save counter it's
+  checked against (`vault.seen`) lives in the same folder, so someone who can replace both gets past it.
+- **Old data can survive on the disk**: after a password change no *file* opens with the old password, but SSDs
+  can keep old blocks.
 - The Android APK hasn't been tested on a real phone yet; the export/import file picker is the least certain part.
 - The encryption is built from reviewed primitives, but this combination and its code have had no outside review.
 

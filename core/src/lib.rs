@@ -41,6 +41,10 @@ pub enum Error {
     Format(&'static str),
     #[error("no such item")]
     NotFound,
+    /// The file opened, but it is older than one this device has already seen: someone may have put back an
+    /// old copy (with old passwords, or items you deleted).
+    #[error("this vault file is older than the one last opened on this device (save {found}, expected {expected} or later); it may have been replaced with an old copy")]
+    RolledBack { found: u64, expected: u64 },
 }
 
 // ---------------------------------------------------------------------------------------------- items
@@ -78,6 +82,20 @@ pub struct Item {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct VaultData {
     pub items: Vec<Item>,
+    /// Random id of this vault, so a device can tell its own vault's history apart from a different vault.
+    /// Empty in files from v0.1.1 and earlier; filled in when they are opened.
+    #[serde(default)]
+    pub vault_id: String,
+    /// Goes up by one on every save. Encrypted and authenticated with the items, so it can't be edited.
+    #[serde(default)]
+    pub generation: u64,
+}
+
+/// What a device remembers about the newest copy of a vault it has opened, for [`Vault::check_rollback`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Seen {
+    pub vault_id: String,
+    pub generation: u64,
 }
 
 /// What an import changed.
@@ -111,6 +129,8 @@ pub struct Vault {
     kek: Key,
     vault_key: Key,
     data: VaultData,
+    /// Opened from a file without a vault id (v0.1.1 or older): save it soon so the id sticks.
+    upgraded: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -125,7 +145,8 @@ impl Vault {
         let mut salt = [0u8; 32];
         random_bytes(&mut salt);
         let kek = subkey(&*derive_root(password, &salt, &kdf)?, b"key encryption key");
-        Ok(Vault { kdf, salt, kek, vault_key: random_key(), data: VaultData::default() })
+        let data = VaultData { items: Vec::new(), vault_id: new_id(), generation: 0 };
+        Ok(Vault { kdf, salt, kek, vault_key: random_key(), data, upgraded: false })
     }
 
     /// Reads the Argon2 settings of a file without the password, e.g. to warn that unlocking will be slow.
@@ -145,8 +166,12 @@ impl Vault {
         let vk = open(&kek, f.wrap_aad, f.wrapped)?;
         let vault_key: Key = Zeroizing::new(vk.as_slice().try_into().map_err(|_| Error::Tampered)?);
         let padded = open(&subkey(&vault_key, b"vault body"), f.body_aad, f.body)?;
-        let data = unpad(&padded)?;
-        Ok(Vault { kdf: f.header.kdf, salt, kek, vault_key, data })
+        let mut data = unpad(&padded)?;
+        let upgraded = data.vault_id.is_empty();
+        if upgraded {
+            data.vault_id = new_id();
+        }
+        Ok(Vault { kdf: f.header.kdf, salt, kek, vault_key, data, upgraded })
     }
 
     /// The encrypted file, ready to write to disk. Fresh nonces every time.
@@ -165,8 +190,40 @@ impl Vault {
         out
     }
 
+    /// The next version of the file: bumps the save counter, then encrypts. Use this to save over the vault.
+    pub fn next_bytes(&mut self) -> Vec<u8> {
+        self.data.generation += 1;
+        self.upgraded = false;
+        self.to_bytes()
+    }
+
     pub fn kdf(&self) -> KdfParams {
         self.kdf
+    }
+
+    /// Whether this vault came from an older file without an id and should be saved to record one.
+    pub fn needs_save(&self) -> bool {
+        self.upgraded
+    }
+
+    /// What a device should remember after opening or saving this vault.
+    pub fn seen(&self) -> Seen {
+        Seen { vault_id: self.data.vault_id.clone(), generation: self.data.generation }
+    }
+
+    /// Rollback check: refuses a file older than the newest copy of the same vault this device has opened.
+    /// A different vault (another id) passes; it has its own password and history.
+    ///
+    /// Honest limit: the device's memory lives next to the vault, so someone who can replace both files (or
+    /// delete the memory) gets past this. It catches an old vault file put back on its own: a stale synced copy,
+    /// an old backup, a tool that only swaps that one file. A hardware counter is the real fix (RESEARCH.md).
+    pub fn check_rollback(&self, seen: Option<&Seen>) -> Result<(), Error> {
+        match seen {
+            Some(s) if s.vault_id == self.data.vault_id && self.data.generation < s.generation => {
+                Err(Error::RolledBack { found: self.data.generation, expected: s.generation })
+            }
+            _ => Ok(()),
+        }
     }
 
     /// New master password (and optionally new Argon2 settings). Re-wraps the vault key; items are untouched.
@@ -227,7 +284,7 @@ impl Vault {
     /// An export file of every item (and deletion) under its own password and fresh keys, for another device.
     pub fn export(&self, password: &[u8], kdf: KdfParams) -> Result<Vec<u8>, Error> {
         let mut v = Vault::create(password, kdf)?;
-        v.data = self.data.clone();
+        v.data.items = self.data.items.clone();
         Ok(v.to_bytes())
     }
 

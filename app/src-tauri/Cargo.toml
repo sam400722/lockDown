@@ -1,6 +1,6 @@
 [package]
 name = "lockdown"
-version = "0.1.1"
+version = "0.1.2"
 description = "Post-quantum password, notes and identity vault"
 edition = "2021"
 

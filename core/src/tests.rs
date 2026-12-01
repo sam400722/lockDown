@@ -194,3 +194,46 @@ fn generated_passwords() {
     }
     assert_ne!(*generate_password(20, true), *generate_password(20, true));
 }
+
+#[test]
+fn an_old_copy_of_the_vault_is_caught() {
+    let (mut v, _) = sample();
+    let old = v.next_bytes(); // save 1: has "Email" with hunter2
+    v.upsert(login("Bank", "s3cret")).unwrap();
+    let new = v.next_bytes(); // save 2
+    let device = Vault::open(&new, b"correct horse battery staple").unwrap().seen();
+    assert_eq!(device.generation, 2);
+
+    let back = Vault::open(&old, b"correct horse battery staple").unwrap();
+    assert_eq!(back.check_rollback(Some(&device)), Err(Error::RolledBack { found: 1, expected: 2 }));
+    // The current file, a newer one, a first open and a different vault all pass.
+    assert!(Vault::open(&new, b"correct horse battery staple").unwrap().check_rollback(Some(&device)).is_ok());
+    assert!(back.check_rollback(None).is_ok());
+    let other = Vault::create(b"another vault", T).unwrap();
+    assert!(other.check_rollback(Some(&device)).is_ok());
+    // The counter is inside the encrypted body: editing it means breaking the seal.
+    assert!(!new.windows(12).any(|w| w == b"\"generation\""));
+}
+
+#[test]
+fn vaults_from_older_versions_get_an_id_on_first_save() {
+    let (mut v, _) = sample();
+    v.data.vault_id.clear();
+    let legacy = v.to_bytes();
+    let mut opened = Vault::open(&legacy, b"correct horse battery staple").unwrap();
+    assert!(opened.needs_save() && !opened.seen().vault_id.is_empty());
+    let id = opened.seen().vault_id;
+    let saved = opened.next_bytes();
+    assert!(!opened.needs_save());
+    let again = Vault::open(&saved, b"correct horse battery staple").unwrap();
+    assert_eq!(again.seen().vault_id, id);
+    assert_eq!(again.items().len(), 2);
+}
+
+#[test]
+fn exports_get_their_own_id() {
+    let (v, _) = sample();
+    let e = Vault::open(&v.export(b"transfer", T).unwrap(), b"transfer").unwrap();
+    assert_ne!(e.seen().vault_id, v.seen().vault_id);
+    assert_eq!(e.items().len(), 2);
+}

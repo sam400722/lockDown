@@ -99,6 +99,13 @@ try:
         page.click(".list li:has-text('Wifi')")
         page.evaluate("window.__TAURI__.core.invoke('list_items').then(l => window.__TAURI__.core.invoke('delete_item', {id: l.find(i => i.title === 'Wifi').id}))")
         check(len(page.evaluate("window.__TAURI__.core.invoke('list_items')")) == 2, "delete works")
+
+        # Rollback: put back the older vault file read above (before the delete) and try to unlock it
+        page.click("#lockNow"); page.wait_for_selector("#lockBtn:has-text('Unlock')")
+        open(os.path.join(DATA, "vault.lockdown"), "wb").write(raw)
+        page.fill("#pw1", MASTER); page.click("#lockBtn")
+        page.wait_for_selector("#lockErr:has-text('older than the one last opened')", timeout=30000)
+        check(True, "an old copy of the vault file is refused on unlock")
         page.screenshot(path=os.path.join(SCR, "ld_3_list.png"))
 finally:
     subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)

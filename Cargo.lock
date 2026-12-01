@@ -2139,7 +2139,7 @@ dependencies = [
 
 [[package]]
 name = "lockdown"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "base64 0.23.1",
  "lockdown-core",
