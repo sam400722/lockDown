@@ -16,7 +16,7 @@ vault security. **Experimental: not audited, don't trust it with anything you ca
   excluded from cloud backup and device-to-device transfer.
 - Refuses an older copy of the vault file put back in place of the current one (save counter sealed in the vault).
 
-Tests: `cargo test --release -p lockdown-core` (16 attack tests: wrong keys, every flipped byte, truncation,
+Tests: `cargo test --release -p lockdown-core` (17 attack tests: wrong keys, every flipped byte, truncation,
 downgraded settings, export/import merging) and `python tests/e2e_desktop.py` (drives the real desktop window).
 
 ## Look
@@ -26,6 +26,9 @@ pane, notification balloons and an auto-lock countdown in the status bar. The wi
 Controls come from [XP.css](https://github.com/botoxparty/XP.css) (MIT, vendored in `app/ui/vendor/` with its
 license); the icons are drawn for lockDown. The redesign followed the checks in
 [unslop](https://github.com/heydamir/unslop) by Damir Sokolovsky (CC BY 4.0): no emoji, one spacing grid, plain copy.
+
+**Next: Paranoid mode**, a four-layer cascade (AES-256, XChaCha20, Serpent, Threefish-1024) with Argon2id plus
+scrypt and a required key file. Designed, not built yet: see [PARANOID.md](PARANOID.md).
 
 ## Known weaknesses (being worked on, see [RESEARCH.md](RESEARCH.md))
 

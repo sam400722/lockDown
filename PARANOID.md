@@ -1,0 +1,303 @@
+# Paranoid: specification (draft 1)
+
+**Status: design only. Nothing here is implemented yet.** This is step 1 of the plan in
+[RESEARCH.md](RESEARCH.md#1-the-paranoid-protocol): fix the exact construction, and the argument for it, before
+writing code. It will change as it gets reviewed; every change is recorded at the bottom.
+
+## 1. What Paranoid claims, and what it doesn't
+
+**Claim.** To read or undetectably change a Paranoid vault file, an attacker who has the file must do one of:
+
+1. get the master password **and** the second factor (key file or hardware key), or
+2. break **every** encryption layer (four designs from different families and design teams), or
+3. break **both** hash families used for key derivation (SHA-2 and SHA-3) in a way that defeats them as
+   pseudorandom functions, not merely by finding collisions.
+
+A large quantum computer doesn't change this: nothing in Paranoid is public-key cryptography, so Shor's algorithm
+has nothing to attack, and Grover's algorithm at most halves key strength (the smallest key is 256 bits, so at
+least 128-bit security remains).
+
+**Not claimed.** Paranoid only protects the file. It does nothing about:
+
+- someone reading the device's memory while the vault is unlocked (keys and items are in RAM then);
+- a keylogger or screen recorder catching the master password or what's shown;
+- a weak master password together with a stolen second factor;
+- bugs in our code or in the libraries (the tests below are there to find them, not to rule them out);
+- a broken operating-system random number generator. Layer 1 limits the damage (see 6.2), but every key comes
+  from that generator.
+
+## 2. Design rules
+
+1. **Independent keys.** Every layer, MAC and commitment gets its own key. No key can be computed from another,
+   except by going down one-way derivations from a common parent (section 4).
+2. **Unrelated designs.** The layers come from different structural families (SPN, ARX, a large-block tweakable
+   cipher) and different designers, so a single new attack technique is unlikely to break more than one.
+3. **Holds if any one holds.** The security argument (section 8) must show confidentiality holds if *any single
+   layer* holds, and integrity holds if the outer MAC *or* either inner AEAD holds.
+4. **Only reviewed primitives protect data.** LD-1, our own experimental layer, is optional, outermost, and keyed
+   independently, which makes it provably unable to weaken the layers under it (8.4).
+5. **Fail closed, say little.** Any failure stops decryption with one of exactly two errors: "wrong password or key
+   file" or "the file was changed or damaged". Comparisons are constant-time.
+6. **Everything is authenticated.** The header, including every parameter, is bound into every seal, so the file
+   can't be downgraded (to fewer layers or weaker settings) without detection.
+
+## 3. Inputs
+
+| Input | Where it comes from | Size |
+|---|---|---|
+| `pw` | Master password, typed | any (at least 10 characters) |
+| `F` | **Desktop:** a key file: 32 random bytes made when Paranoid is turned on, kept wherever the user chooses (USB stick, etc.). **Android:** `HMAC-SHA256` computed *inside* Android Keystore (StrongBox if present) with a non-exportable key, over the header's `salt_f`; the key never leaves the hardware. | 32 bytes |
+| `salt_a`, `salt_b`, `salt_f` | Random, stored in the header | 32 bytes each |
+
+Paranoid mode **requires** `F`. Without a second factor, the KDF changes below would only make guessing slower;
+with it, guessing the password alone gets an attacker nothing.
+
+**Honest cost of `F`:** lose the key file (or the phone's Keystore key, e.g. after a factory reset) and the vault
+is gone for good, same as forgetting the password. Moving between devices therefore uses exports (section 7.3),
+which can't depend on one device's hardware key.
+
+## 4. Key derivation
+
+### 4.1 From the password to two independent roots
+
+Two memory-hard functions run **side by side** on the password, with separate salts:
+
+```
+A = Argon2id(pw, salt_a, m = 1 GiB, t = 3, p = 4)  → 64 bytes    (phones: m = 256 MiB, t = 4, p = 2)
+B = scrypt(pw, salt_b, N = 2^17, r = 8, p = 1)       → 64 bytes    (128 MiB; final N set by measurement, 9)
+```
+
+Side by side rather than chained, so each result is its own secret: `B` doesn't depend on `A`. An attacker must
+pay for both on every guess, so a weakness that makes one cheap still leaves the other's cost.
+
+The second factor is mixed into each root with a hash from a different family:
+
+```
+R_a = HKDF-SHA512-Extract(salt = F, ikm = A)          (64 bytes)
+R_b = HKDF-SHA3-512-Extract(salt = F, ikm = B)        (64 bytes)
+```
+
+### 4.2 The dual-hash expander
+
+Every key Paranoid uses comes from this one function:
+
+```
+K(label) = HKDF-SHA512-Expand(R_a, label, 32)  XOR  HKDF-SHA3-512-Expand(R_b, label, 32)
+```
+
+**Why XOR of two expansions:** XOR of two pseudorandom functions under **independent keys** is a pseudorandom
+function if *either* one is (the standard robust-combiner result). Here the two keys are `R_a` and `R_b`, which come
+from different memory-hard functions with different salts.
+
+**Where independence is only approximate:** `R_a` and `R_b` both depend on the same `pw` and `F`. If an attacker
+learns `pw` and `F`, both fall together. That is unavoidable, since those *are* the secret. The combiner protects
+against a broken hash family, not a leaked password.
+
+**Labels** are ASCII strings, unique per use, prefixed `"lockDown paranoid v2 "`. For example:
+`"... kek layer 1"`, `"... body layer 3"`, `"... body mac"`, `"... commit"`. A unit test checks that no label is
+used twice.
+
+### 4.3 The key hierarchy
+
+```
+pw, F ──(4.1)──► R_a, R_b ──K()──► KEK keys: kek-layer-1..4, kek-mac, kek-commit
+                                         │ seal (section 6)
+                                         ▼
+                             VK = 64 random bytes, the vault key, stored sealed in the file
+                                         │ VK[0..32] → R'_a,  VK[32..64] → R'_b   (same expander, 4.2)
+                                         ▼
+                        body keys: body-layer-1..4, body-mac, body-commit (and ld1 if enabled)
+```
+
+The vault key `VK` is random. It is split into two halves that act as the two independent roots for the body
+keys, so here the combiner's keys are truly independent. As in v1, changing the password (or the key file) makes
+a **new `VK`** and re-encrypts everything (the rule added in commit `962da0b`).
+
+## 5. The file (format version 2)
+
+```
+"LOCKDOWN" | version u8 = 2 | header length u32 LE | header JSON
+           | wrapped length u32 LE | sealed VK (section 6, with the KEK keys)
+           | sealed body (section 6, with the body keys)
+```
+
+Header JSON (every field authenticated, see 6.3):
+
+```json
+{ "mode": "paranoid", "layers": ["aes-256-gcm-siv", "xchacha20-poly1305", "serpent-256-ctr", "threefish-1024-ctr"],
+  "ld1": false, "argon2": {"m_kib": 1048576, "t": 3, "p": 4}, "scrypt": {"log_n": 17, "r": 8, "p": 1},
+  "salt_a": "<b64>", "salt_b": "<b64>", "salt_f": "<b64>", "factor": "keyfile" | "android-keystore" }
+```
+
+The reader accepts only the exact layer list above (plus LD-1 if `ld1` is true), and enforces minimums on every
+KDF parameter as v1 does, so an attacker can't rewrite the header to ask for fewer layers or cheap settings. The
+seals would fail anyway, but the check refuses the file before any expensive work. Version 1 files keep opening
+with the v1 code. A vault is switched to Paranoid by re-encrypting it, never by editing it in place.
+
+## 6. The seal
+
+The same construction seals the vault key (with the KEK keys) and the body (with the body keys).
+
+### 6.1 Layers, innermost first
+
+| # | Layer | Family / designers | Nonce | Adds |
+|---|---|---|---|---|
+| 1 | AES-256-GCM-SIV | SPN; Daemen–Rijmen; mode by Gueron–Langley–Lindell | 12 B random | 16 B tag |
+| 2 | XChaCha20-Poly1305 | ARX; Bernstein | 24 B random | 16 B tag |
+| 3 | Serpent-256 in CTR mode | SPN, 32 rounds; Anderson–Biham–Knudsen | 16 B random IV | none |
+| 4 | Threefish-1024 in CTR mode | large-block tweakable ARX; Schneier, Ferguson et al. | 16 B random, used as the tweak | none |
+| 5 | *(optional)* LD-1 | ours, experimental (section 10) | its own | its own |
+
+Then over the whole thing:
+
+```
+commit = HMAC-SHA512(K_commit, header || "commit")                    (32 bytes, truncated)
+mac    = HMAC-SHA3-512(K_mac, header || everything before mac)        (64 bytes)
+sealed = commit || nonces || layer-4 ciphertext || mac
+```
+
+Layers 3 and 4 are bare stream encryptions with no tag of their own. Tampering with them is caught by the outer
+`mac`, and if that is somehow broken, by the tags of layers 1 and 2 underneath.
+
+### 6.2 Why this order
+
+For confidentiality with independent keys, order doesn't matter: any one layer is enough, whatever its position
+(8.1). It matters in two weaker senses, so we choose deliberately:
+
+- **Maurer–Massey (1993)** showed that, in models where the attacker exploits what the plaintext looks like, a
+  cascade is guaranteed to be at least as strong as its *first* cipher (the one touching the plaintext), but not
+  necessarily as strong as the later ones. So the layer we trust most goes first: **AES-256**, the most
+  cryptanalysed block cipher in existence.
+- **Nonce misuse.** If the random number generator ever repeats nonces, AES-GCM-SIV leaks only whether two
+  plaintexts were identical, where most modes leak far more. Putting it next to the plaintext limits damage from
+  the one failure Paranoid can't otherwise hedge.
+
+XChaCha20 sits second because it's an ARX design: the most different from AES of the reviewed AEADs. Serpent
+(a conservative SPN with large security margins) and Threefish (1024-bit key and block, so even Grover leaves
+512-bit key strength) are outermost, where their lack of a built-in tag is covered by the MAC.
+
+### 6.3 Opening, and what gets authenticated
+
+1. Parse the header and enforce its rules (5); derive keys (Argon2id and scrypt run here, the slow part).
+2. Recompute `commit`; a mismatch is **"wrong password or key file"**, the only point where that error can occur.
+3. Recompute `mac` over header and ciphertext; a mismatch is **"the file was changed or damaged"**. Nothing is
+   decrypted before this succeeds.
+4. Peel layers 4, 3, 2, 1. A tag failure at layer 2 or 1 also reports "changed or damaged".
+
+Every layer's associated data (and every MAC input) begins with the full header, plus for the body, everything in
+the file before the body, as v1 does. A file can't be spliced from parts of two files.
+
+**Timing:** what runs before the `commit` and `mac` checks doesn't depend on any secret except through the KDFs,
+which take the same time for right and wrong passwords. Both comparisons use `subtle` (constant time). The two
+error messages are deliberate: telling "wrong password" from "tampered" is useful, and reveals nothing an attacker
+holding the file couldn't learn by trying a password themselves.
+
+## 7. Behaviour in the app
+
+1. **Turning Paranoid on** (Tools): asks for the master password, creates the key file (desktop: a save dialog;
+   Android: a Keystore key), re-encrypts the vault as version 2, keeps the v1 file only until the v2 file has been
+   written and re-opened successfully, then deletes it.
+2. **Unlocking** asks for the password and, on desktop, for the key file (its location can be remembered; the
+   *location*, never the contents).
+3. **Exports** are sealed with the same layers and KDFs but **without** `F` (password only, `"factor": "none"`), so
+   another device can import them. The export dialog says so plainly: an export is protected by its password alone.
+4. Rollback protection, the `.bak` handling and the auto-lock work as in v1.
+
+## 8. Security argument (sketch; the full write-up is a deliverable)
+
+### 8.1 Confidentiality: any one layer is enough
+
+Model: IND-CPA, independent layer keys. Suppose layer *i* is IND-CPA secure. Build an adversary B against layer
+*i* from any adversary A against the whole cascade: B picks fresh keys for every other layer itself (it can,
+because they're independent of layer *i*'s key), computes layers 1..i-1 on A's messages, sends the results to its
+own challenger, and applies layers i+1..4 to what comes back. B's advantage equals A's. Hence the cascade is
+IND-CPA if any one layer is. Key independence (4.2) is what makes the reduction work, and is why section 4 matters
+as much as the ciphers.
+
+### 8.2 Integrity
+
+The outer `mac` is encrypt-then-MAC with HMAC-SHA3-512, so ciphertext integrity holds if HMAC-SHA3-512 is a PRF.
+By Bellare–Namprempre (2000), IND-CPA plus ciphertext integrity gives IND-CCA.
+
+**Open item:** the fallback "if the MAC is broken, layers 1 and 2 still catch forgeries" is intuitive but not
+automatic. Dodis and Katz (2005) showed chosen-ciphertext security does not simply compose in multiple
+encryption. The full write-up must prove this case or state precisely what it rests on.
+
+### 8.3 Key derivation
+
+Holds if Argon2id **or** scrypt makes guessing expensive, **and** the second factor isn't stolen, **and**
+HKDF-SHA512 **or** HKDF-SHA3-512 is a PRF (4.2).
+
+### 8.4 LD-1 can't hurt
+
+LD-1 is applied outermost with its own independent key. By the 8.1 reduction applied to layers 1..4, an adversary
+against the cascade with LD-1 can be turned into one against the cascade without it, since the reduction can
+compute LD-1 itself. So LD-1 can't reduce security, *provided its implementation never touches the other keys or
+the plaintext*. That proviso is enforced by code structure and tests, not by math.
+
+### 8.5 Quantum attackers
+
+No public-key operation exists anywhere in Paranoid. Grover's search gives at most a square-root speed-up against
+symmetric keys: AES-256, XChaCha20 and Serpent-256 keep about 128-bit security, Threefish-1024 about 512-bit,
+HMAC and HKDF outputs are 256 bits or more. Password guessing on a quantum computer would need each Argon2id and
+scrypt evaluation (over a gigabyte of memory) inside a quantum circuit, which is far beyond any foreseeable
+machine. The password and the key file remain the practical targets.
+
+## 9. Costs (to be measured, per the "measure before and after" rule)
+
+| | v1 today | Paranoid target |
+|---|---|---|
+| Unlock time, desktop | 1.2 s (Argon2id) | at most 3 s (Argon2id plus scrypt, N chosen to fit) |
+| Unlock time, phone | 0.4 s (measured on this PC's preset) | at most 2 s, to measure on a real phone |
+| Size added per seal | 100 bytes | 196 bytes (commit 32, four nonces 68, two tags 32, mac 64) |
+| Peak memory while unlocking | 1 GiB | 1 GiB (the two KDFs run one after another, so memory doesn't add up) |
+
+Encrypting the body through four layers costs microseconds for a vault of a few hundred items; the KDFs dominate.
+
+## 10. LD-1
+
+Research only. Outermost, optional, off by default, independently keyed (8.4). Design work happens in its own
+document. Evaluation before it can even be offered as an option: SAT/MILP search for differential and linear
+trails, Gohr-style (CRYPTO 2019) neural distinguishers on reduced rounds, and publishing the results whatever they
+are. Until then, `"ld1": true` is rejected by release builds.
+
+## 11. Implementation plan
+
+**Crates.** `aes-gcm-siv`, `chacha20poly1305`, `serpent`, `threefish`, `ctr`, `scrypt`, `argon2`, `sha2`, `sha3`,
+`hmac`, `hkdf` (all current releases checked 2026-11-30) and `subtle`.
+
+**Honest weakness:** every one of these except `subtle` comes from the RustCrypto project. The *designs* are
+unrelated, but one organisation's code review, build pipeline and coding habits sit under all of them. Mitigations
+to evaluate: take one layer from an independent implementation (e.g. AES from `aws-lc-rs`), and check every layer
+against official test vectors so a shared bug can't hide.
+
+**Code shape.** A new `core/src/paranoid.rs`, with one function per layer and no shared state between them. The
+v1 code stays untouched, and v1 files open exactly as before.
+
+**Tests, in addition to the 17 v1 attack tests run against v2 files:**
+
+- known-answer tests for every primitive against the published test vectors;
+- **layer ablation:** for each layer *i*, a test build where layer *i* is replaced by "do nothing" still hides the
+  plaintext and still detects every flipped byte, which demonstrates the "any one holds" property in the code;
+- downgrade attempts: header rewritten to fewer layers, older version, cheaper KDF parameters, missing factor;
+- wrong or missing key file is reported as "wrong password or key file", never as a crash or a hint;
+- cross-format confusion: a v2 file fed to the v1 reader and the reverse; an export opened as a vault and the
+  reverse;
+- label uniqueness (4.2); fuzzing the parser;
+- timing: the share of wrong-password unlocks that differ in duration from right-password ones beyond noise,
+  measured over many runs.
+
+## 12. Open questions
+
+1. scrypt parameters: N = 2^17 is a starting point; fix by measuring on desktop and a real phone.
+2. The full 8.2 argument, or a design change that makes it straightforward (for example authenticating each layer
+   separately, at 16 to 64 more bytes per layer).
+3. Threefish-1024 in CTR mode with the nonce as the tweak: confirm against the crate's API and the Threefish
+   specification's guidance on tweak use.
+4. The Android factor: StrongBox availability varies by phone; decide the fallback (TEE-backed Keystore) and how
+   to tell the user which one they got.
+5. Whether exports should optionally carry the second factor (only for moving between devices that share it).
+
+## Changes
+
+- **Draft 1** (2026-11-30): first complete draft.
