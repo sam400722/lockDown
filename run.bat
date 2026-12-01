@@ -34,6 +34,8 @@ if /i "%MODE%"=="build" (
 if /i "%MODE%"=="test" (
     cargo test --release -p lockdown-core || goto :fail
     cargo test --release -p lockdown || goto :fail
+    rem Dev mode builds a window that loads from a dev server; touching the config makes this build embed the page again
+    copy /b app\src-tauri\tauri.conf.json +,, app\src-tauri\tauri.conf.json >nul
     cargo build -p lockdown || goto :fail
     python tests\e2e_desktop.py || goto :fail
     goto :end

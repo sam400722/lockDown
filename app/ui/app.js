@@ -1,6 +1,7 @@
 // lockDown's page. Secrets stay in Rust: the list never receives secret values, copying goes Rust -> clipboard,
 // and the page only sees a secret when the user reveals it or opens the edit form. All text is put on the page
-// with textContent (never innerHTML), so an item's contents can't inject script.
+// with textContent (never innerHTML), so an item's contents can't inject script. (Icons come from fixed markup in
+// icons.js.) The look: a 2001 desktop, start-up screen, welcome screen and all.
 "use strict";
 const T = window.__TAURI__;
 const invoke = T.core.invoke;
@@ -10,11 +11,12 @@ const AUTO_LOCK_MS = 5 * 60 * 1000;   // lock after 5 minutes without input
 const HIDDEN_LOCK_MS = 60 * 1000;     // ...or 1 minute after the app goes to the background
 
 const KINDS = {
-  login: { icon: "🔑", label: "Login", fields: [["Username", false], ["Password", true], ["Website", false], ["Notes", false]] },
-  note: { icon: "📝", label: "Note", fields: [["Note", false]] },
-  identity: { icon: "🪪", label: "Identity", fields: [["Full name", false], ["Email", false], ["Phone", false], ["Address", false],
+  login: { icon: "key", label: "Login", fields: [["Username", false], ["Password", true], ["Website", false], ["Notes", false]] },
+  note: { icon: "note", label: "Note", fields: [["Note", false]] },
+  identity: { icon: "identity", label: "Identity", fields: [["Full name", false], ["Email", false], ["Phone", false], ["Address", false],
     ["Date of birth", false], ["ID / passport number", false], ["Notes", false]] },
 };
+const TAB_NAMES = { all: "All items", login: "Logins", note: "Notes", identity: "Identities", fav: "Favourites" };
 const MULTILINE = new Set(["Note", "Notes", "Address"]);
 // Only password fields are secret (hidden until revealed, never sent to the list); every other field is shown as is.
 const isSecretName = (name) => /password/i.test(name);
@@ -35,13 +37,54 @@ function h(tag, props = {}, ...kids) {
   for (const c of kids.flat()) if (c != null) el.append(c instanceof Node ? c : document.createTextNode(String(c)));
   return el;
 }
-function toast(msg, ms = 2200) {
-  const t = $("toast"); t.textContent = msg; t.classList.remove("hidden");
-  clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.add("hidden"), ms);
+/** Fills every <span data-icon="name" data-size="n"> under `root` with its icon. */
+function paintIcons(root = document) {
+  for (const el of root.querySelectorAll("[data-icon]:empty")) el.append(icon(el.dataset.icon, +(el.dataset.size || 16)));
 }
-function modal(...kids) { const b = $("modalBody"); b.replaceChildren(...kids); $("modal").classList.remove("hidden"); }
-function closeModal() { $("modal").classList.add("hidden"); $("modalBody").replaceChildren(); }
-$("modal").addEventListener("click", (e) => { if (e.target.id === "modal") closeModal(); });
+/** A small button with an icon and a tooltip. */
+function iconBtn(name, title, onclick, cls = "small") {
+  return h("button", { class: cls, type: "button", title, "aria-label": title, onclick }, icon(name, 16));
+}
+
+/** A notification balloon in the corner. */
+function toast(msg, ms = 2600) {
+  $("toastText").textContent = msg; $("toast").classList.remove("hidden");
+  clearTimeout(toast.t); toast.t = setTimeout(() => $("toast").classList.add("hidden"), ms);
+}
+$("toast").addEventListener("click", () => $("toast").classList.add("hidden"));
+
+/** A dialog window. `modal.onClose` runs when it is closed with the title-bar button or Escape. */
+function modal(title, ...kids) {
+  $("modalTitle").textContent = title;
+  $("modalBody").replaceChildren(...kids.flat().filter(Boolean));
+  $("modal").classList.remove("hidden");
+  modal.onClose = null;
+  const first = $("modalBody").querySelector("input, button.default, button");
+  if (first) first.focus();
+}
+function closeModal() {
+  if ($("modal").classList.contains("hidden")) return;
+  $("modal").classList.add("hidden"); $("modalBody").replaceChildren();
+  const f = modal.onClose; modal.onClose = null; if (f) f();
+}
+$("modalClose").addEventListener("click", closeModal);
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeModal(); });
+
+/** A yes/no question in a dialog window. Resolves true for yes. */
+function ask(text, { title = "lockDown", yes = "Yes", no = "No", kind = "warning" } = {}) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v) => { if (done) return; done = true; closeModal(); resolve(v); };
+    modal(title,
+      h("div", { class: "ask" }, icon(kind, 32), h("p", { text })),
+      h("div", { class: "buttons" },
+        h("button", { class: "default", text: yes, onclick: () => finish(true) }),
+        h("button", { text: no, onclick: () => finish(false) })));
+    modal.onClose = () => { if (!done) { done = true; resolve(false); } };
+  });
+}
+
+function setTitle(t) { $("winTitle").textContent = t ? `lockDown - ${t}` : "lockDown"; }
 
 // ------------------------------------------------------------------ password strength (rough entropy estimate)
 function strength(pw) {
@@ -56,25 +99,36 @@ function strength(pw) {
 }
 function showStrength(pw) {
   const b = strength(pw), box = $("strength");
-  const [label, color] = b < 50 ? ["Weak: easy to guess", "#ff6b6b"] : b < 70 ? ["OK", "#f5c451"] : b < 90 ? ["Strong", "#2ee6b4"] : ["Excellent", "#2ee6b4"];
-  box.querySelector("i").style.width = Math.min(100, b) + "%";
-  box.querySelector("i").style.background = color;
-  box.querySelector("span").textContent = pw ? `${label} (≈${b} bits). A 6-word passphrase is best.` : "";
+  const label = b < 50 ? "Weak, easy to guess" : b < 70 ? "OK" : b < 90 ? "Strong" : "Excellent";
+  box.querySelector("progress").value = Math.min(100, b);
+  box.querySelector("span").textContent = pw ? `${label}, about ${b} bits. A 6-word passphrase is best` : "";
 }
 
 // ------------------------------------------------------------------ lock screen
+function lockLabel(text) { $("lockBtnText").textContent = text; $("lockBtn").title = text; }
+function unlockingView(on) {
+  $("lockForm").classList.toggle("hidden", on);
+  $("unlocking").classList.toggle("hidden", !on);
+}
 async function showLock() {
   st = await invoke("status");
+  document.body.classList.toggle("mobile", st.mobile);
   selected = null; items = [];
+  closeModal();
   $("vaultScreen").classList.add("hidden"); $("lockScreen").classList.remove("hidden");
+  unlockingView(false);
   const creating = !st.exists;
-  $("pw2").classList.toggle("hidden", !creating);
+  setTitle(creating ? "New vault" : "Locked");
+  $("pw2Row").classList.toggle("hidden", !creating);
   $("strength").classList.toggle("hidden", !creating);
+  $("tileName").textContent = creating ? "New vault" : "My vault";
+  $("pw1Label").textContent = creating ? "Choose a master password" : "Type your master password";
   $("lockHint").textContent = creating
-    ? "Choose a master password. It can't be recovered: if you forget it, the vault is gone for good."
-    : "Enter your master password.";
-  $("lockBtn").textContent = creating ? "Create vault" : "Unlock";
+    ? "To begin, choose a master password. It can't be recovered: if you forget it, the vault is gone for good."
+    : "To begin, type your master password.";
+  lockLabel(creating ? "Create vault" : "Unlock");
   $("pw1").value = $("pw2").value = ""; $("lockErr").textContent = "";
+  showStrength("");
   $("pw1").focus();
 }
 $("pw1").addEventListener("input", () => { if (!st.exists) showStrength($("pw1").value); });
@@ -82,28 +136,37 @@ $("lockForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   const pw = $("pw1").value, btn = $("lockBtn");
   $("lockErr").textContent = "";
+  if (!pw) return ($("lockErr").textContent = "Type your master password first.");
   if (!st.exists) {
     if (pw.length < 10) return ($("lockErr").textContent = "Use at least 10 characters.");
     if (pw !== $("pw2").value) return ($("lockErr").textContent = "The two passwords don't match.");
-    if (strength(pw) < 50 && !(await T.dialog.ask("This password is weak and could be guessed. Use it anyway?", { title: "lockDown", kind: "warning" }))) return;
+    if (strength(pw) < 50 && !(await ask("This password is weak and could be guessed. Use it anyway?", { title: "Weak password" }))) return;
   }
-  btn.disabled = true; btn.textContent = st.exists ? "Unlocking…" : "Creating…";
+  btn.disabled = true;
+  $("unlocking").textContent = st.exists ? "welcome" : "setting up";
+  unlockingView(true);
   try {
     await invoke(st.exists ? "unlock" : "create_vault", { password: pw });
     $("pw1").value = $("pw2").value = "";
     await showVault();
   } catch (err) {
-    $("lockErr").textContent = String(err);
-    btn.textContent = st.exists ? "Unlock" : "Create vault";
+    unlockingView(false);
+    $("lockErr").textContent = errText(err);
+    $("pw1").select();
   } finally { btn.disabled = false; }
 });
+
+/** Error text for people: the vault's messages start lower-case, a balloon reads better with a capital. */
+function errText(e) { const t = String(e); return t.charAt(0).toUpperCase() + t.slice(1) + (/[.?]$/.test(t) ? "" : "."); }
 
 // ------------------------------------------------------------------ vault: list
 async function showVault() {
   $("lockScreen").classList.add("hidden"); $("vaultScreen").classList.remove("hidden");
+  emptyDetail("Pick an item on the left, or make a new one.");
   await refresh();
   bumpIdle();
 }
+function emptyDetail(text) { $("detail").replaceChildren(h("p", { class: "empty", text })); }
 async function refresh() {
   try { items = await invoke("list_items"); } catch (e) { return showLock(); }
   renderList();
@@ -121,21 +184,28 @@ function renderList() {
     (!q || it.title.toLowerCase().includes(q) || it.fields.some((f) => !f.secret && f.value.toLowerCase().includes(q))));
   const ul = $("list");
   ul.replaceChildren(...shown.map((it) => h("li", { class: it.id === selected ? "sel" : "", onclick: () => openItem(it.id) },
-    h("div", { class: "ico", text: (KINDS[it.kind] || KINDS.note).icon }),
-    h("div", { class: "txt" }, h("div", { class: "t", text: (it.favorite ? "★ " : "") + (it.title || "(untitled)") }),
+    icon((KINDS[it.kind] || KINDS.note).icon, 32),
+    h("div", { class: "txt" },
+      h("div", { class: "t" }, it.title || "(untitled)", it.favorite ? h("span", { class: "fav", title: "Favourite", text: "★" }) : null),
       h("div", { class: "s", text: subtitle(it) })))));
-  if (!shown.length) ul.append(h("li", { class: "empty", text: items.length ? "Nothing matches." : "Your vault is empty. Tap ＋ New." }));
+  if (!shown.length) ul.append(h("li", { class: "empty", text: items.length ? "Nothing matches." : "Your vault is empty. Use New to add a login, note or identity." }));
+  setTitle(TAB_NAMES[tab]);
+  $("stCount").textContent = `${shown.length} ${shown.length === 1 ? "item" : "items"}` + (shown.length !== items.length ? ` of ${items.length}` : "");
 }
 $("search").addEventListener("input", renderList);
 $("tabs").addEventListener("click", (e) => {
-  const b = e.target.closest("button"); if (!b) return;
+  const b = e.target.closest("a"); if (!b) return;
+  e.preventDefault();
   tab = b.dataset.tab;
   for (const x of $("tabs").children) x.classList.toggle("on", x === b);
   renderList();
 });
 
 // ------------------------------------------------------------------ vault: one item
-function backBtn() { return h("button", { class: "back", text: "← Back", onclick: () => { $("detail").parentElement.classList.remove("showDetail"); selected = null; renderList(); } }); }
+function backBtn() {
+  return h("button", { class: "back", type: "button", onclick: () => { $("detail").parentElement.classList.remove("showDetail"); selected = null; renderList(); } },
+    icon("back", 16), "Back");
+}
 function showPane() { $("detail").parentElement.classList.add("showDetail"); }
 
 function openItem(id) {
@@ -144,32 +214,33 @@ function openItem(id) {
   const kind = KINDS[it.kind] || KINDS.note;
   const fields = it.fields.map((f, i) => {
     if (!f.secret && !f.value) return null;
-    const val = h("div", { class: "val" + (f.secret ? "" : " plain"), text: f.secret ? "••••••••••" : f.value });
+    const val = h("div", { class: "val" + (f.secret ? " secret" : ""), text: f.secret ? "••••••••••" : f.value });
     let shown = false;
     const tools = [];
-    if (f.secret) tools.push(h("button", { class: "icon", title: "Show", text: "👁", onclick: async () => {
+    if (f.secret) tools.push(iconBtn("eye", "Show", async () => {
       shown = !shown; val.textContent = shown ? await invoke("reveal", { id, field: i }) : "••••••••••";
-    } }));
-    tools.push(h("button", { class: "icon", title: "Copy", text: "📋", onclick: async () => {
-      await invoke("copy_field", { id, field: i }); toast("Copied: clears in 30 s");
-    } }));
+    }));
+    tools.push(iconBtn("copy", "Copy", async () => {
+      await invoke("copy_field", { id, field: i }); toast("Copied. The clipboard clears in 30 seconds.");
+    }));
     return h("div", { class: "field" }, h("div", { class: "name", text: f.name }), h("div", { class: "row" }, val, ...tools));
   });
   $("detail").replaceChildren(
     backBtn(),
-    h("h2", {}, h("span", { text: kind.icon }), h("span", { text: it.title || "(untitled)" }), h("span", { class: "badge", text: kind.label })),
-    h("div", { class: "muted tiny", text: "Changed " + new Date(it.modified).toLocaleString() }),
+    h("div", { class: "dHead" }, icon(kind.icon, 48),
+      h("div", {}, h("h2", { text: it.title || "(untitled)" }),
+        h("div", { class: "meta", text: `${kind.label}${it.favorite ? ", favourite" : ""}. Changed ${new Date(it.modified).toLocaleString()}` }))),
     ...fields.filter(Boolean),
     h("div", { class: "actions" },
-      h("button", { class: "primary", text: "Edit", onclick: () => editItem(id) }),
-      h("button", { text: it.favorite ? "☆ Unfavourite" : "★ Favourite", onclick: async () => {
+      h("button", { text: "Edit", onclick: () => editItem(id) }),
+      h("button", { text: it.favorite ? "Remove from favourites" : "Add to favourites", onclick: async () => {
         const full = await invoke("get_item", { id }); full.favorite = !full.favorite;
         await invoke("save_item", { item: full }); await refresh(); openItem(id);
       } }),
-      h("button", { class: "danger", text: "Delete", onclick: async () => {
-        if (!(await T.dialog.ask(`Delete “${it.title}”? This can't be undone.`, { title: "lockDown", kind: "warning" }))) return;
+      h("button", { text: "Delete", onclick: async () => {
+        if (!(await ask(`Delete "${it.title}"? This can't be undone.`, { title: "Delete item" }))) return;
         await invoke("delete_item", { id }); selected = null; await refresh();
-        $("detail").replaceChildren(h("p", { class: "muted center", text: "Deleted." }));
+        emptyDetail("Deleted.");
         $("detail").parentElement.classList.remove("showDetail");
       } })));
   showPane();
@@ -178,22 +249,20 @@ function openItem(id) {
 async function editItem(id, kindName) {
   const it = id ? await invoke("get_item", { id })
     : { id: "", kind: kindName, title: "", favorite: false, fields: KINDS[kindName].fields.map(([name, secret]) => ({ name, value: "", secret })) };
-  const title = h("input", { value: it.title, placeholder: "Title" });
+  const title = h("input", { type: "text", value: it.title, placeholder: "Title", id: "editTitle" });
   const box = h("div");
   const row = (f) => {
     const multi = MULTILINE.has(f.name);
     const val = multi ? h("textarea", { placeholder: f.name }) : h("input", { type: isSecretName(f.name) ? "password" : "text", placeholder: f.name, spellcheck: "false", autocomplete: "off" });
     val.value = f.value;
-    const name = h("input", { value: f.name, placeholder: "Field name" });
+    const name = h("input", { type: "text", class: "nm", value: f.name, placeholder: "Field name", title: "Field name" });
     const tools = h("div", { class: "tools" });
-    if (!multi) {
-      tools.append(h("button", { class: "icon", type: "button", title: "Show / hide", text: "👁", onclick: () => { val.type = val.type === "password" ? "text" : "password"; } }));
-      if (isSecretName(f.name)) tools.append(h("button", { class: "icon", type: "button", title: "Generate", text: "🎲", onclick: () => genInto(val) }));
+    if (isSecretName(f.name) && !multi) {
+      tools.append(iconBtn("eye", "Show or hide", () => { val.type = val.type === "password" ? "text" : "password"; }));
+      tools.append(iconBtn("dice", "Generate a password", () => genInto(val)));
     }
-    const el = h("div", { class: "efield" },
-      h("div", { class: "nm" }, name,
-        h("button", { class: "icon", type: "button", title: "Remove field", text: "✕", onclick: () => el.remove() })),
-      val, tools);
+    tools.append(iconBtn("remove", "Remove this field", () => el.remove()));
+    const el = h("div", { class: "efield" }, name, val, tools);
     el.read = () => ({ name: name.value.trim(), value: val.value, secret: isSecretName(name.value) });
     return el;
   };
@@ -202,55 +271,61 @@ async function editItem(id, kindName) {
     backBtn(),
     h("div", { class: "edit" },
       h("h2", { text: (id ? "Edit " : "New ") + KINDS[it.kind].label.toLowerCase() }),
-      h("label", { text: "Title" }), title,
-      box,
-      h("button", { type: "button", text: "＋ Add field", onclick: () => box.append(row({ name: "", value: "", secret: false })) }),
+      h("div", { class: "titleRow" }, h("label", { for: "editTitle", text: "Title" }), title),
+      h("fieldset", {}, h("legend", { text: "Fields" }), box,
+        h("button", { type: "button", text: "Add a field", onclick: () => box.append(row({ name: "", value: "", secret: false })) })),
       h("div", { class: "actions" },
-        h("button", { class: "primary", text: "Save", onclick: async () => {
+        h("button", { class: "default", text: "Save", onclick: async () => {
           it.title = title.value.trim() || "(untitled)";
           it.fields = [...box.children].map((e) => e.read()).filter((f) => f.name || f.value);
           const newId = await invoke("save_item", { item: it });
-          await refresh(); openItem(newId); toast("Saved");
+          await refresh(); openItem(newId); toast("Saved.");
         } }),
-        h("button", { text: "Cancel", onclick: () => (id ? openItem(id) : $("detail").replaceChildren(h("p", { class: "muted center", text: "Pick an item." }))) }))));
+        h("button", { text: "Cancel", onclick: () => (id ? openItem(id) : emptyDetail("Pick an item on the left, or make a new one.")) }))));
   showPane(); title.focus();
 }
 
 function genInto(input) {
-  const len = h("input", { type: "range", min: "12", max: "64", value: "24" });
-  const sym = h("input", { type: "checkbox" }); sym.checked = true;
-  const out = h("div", { class: "field" }, h("div", { class: "val" }));
-  const roll = async () => { out.firstChild.textContent = await invoke("generate", { length: +len.value, symbols: sym.checked }); lbl.textContent = len.value + " characters"; };
-  const lbl = h("span", { class: "muted" });
+  const len = h("input", { type: "range", min: "12", max: "64", value: "24", id: "genLen" });
+  const sym = h("input", { type: "checkbox", id: "genSym" }); sym.checked = true;
+  const out = h("div", { class: "genOut" });
+  const lbl = h("label", { for: "genLen" });
+  const roll = async () => { out.textContent = await invoke("generate", { length: +len.value, symbols: sym.checked }); lbl.textContent = `Length: ${len.value} characters`; };
   len.oninput = roll; sym.onchange = roll;
-  modal(h("h3", { text: "Generate a password" }), out,
-    h("div", { class: "stack" }, h("div", {}, lbl, len), h("label", { class: "check" }, sym, "symbols"),
-      h("div", { class: "actions" },
-        h("button", { text: "🎲 Again", onclick: roll }),
-        h("button", { class: "primary", text: "Use it", onclick: () => { input.value = out.firstChild.textContent; input.type = "text"; closeModal(); } }))));
+  modal("Generate a password", out,
+    h("div", { class: "stack" }, lbl, len, h("div", { class: "field-row" }, sym, h("label", { for: "genSym", text: "Include symbols" }))),
+    h("div", { class: "buttons" },
+      h("button", { text: "New one", onclick: roll }),
+      h("button", { class: "default", text: "Use it", onclick: () => { input.value = out.textContent; input.type = "text"; closeModal(); } }),
+      h("button", { text: "Cancel", onclick: closeModal })));
   roll();
 }
 
-$("newBtn").addEventListener("click", () => modal(
-  h("h3", { text: "New item" }),
+$("newBtn").addEventListener("click", () => modal("New item",
+  h("p", { text: "What do you want to keep?" }),
   h("div", { class: "menu" }, ...Object.entries(KINDS).map(([k, v]) =>
-    h("button", { text: `${v.icon}  ${v.label}`, onclick: () => { closeModal(); editItem(null, k); } })))));
+    h("button", { onclick: () => { closeModal(); editItem(null, k); } }, icon(v.icon, 32), v.label)))));
+for (const a of document.querySelectorAll("[data-new]")) a.addEventListener("click", (e) => { e.preventDefault(); editItem(null, a.dataset.new); });
 
 // ------------------------------------------------------------------ settings: export, import, password
 function askPassword(titleText, hint, twice) {
   return new Promise((resolve) => {
-    const a = h("input", { type: "password", placeholder: "Password", autocomplete: "off" });
-    const b = h("input", { type: "password", placeholder: "Repeat password", autocomplete: "off" });
+    const a = h("input", { type: "password", id: "askA", autocomplete: "off" });
+    const b = h("input", { type: "password", id: "askB", autocomplete: "off" });
     const e = h("p", { class: "err" });
+    let done = false;
     const go = () => {
       if (twice && a.value.length < 10) return (e.textContent = "Use at least 10 characters.");
       if (twice && a.value !== b.value) return (e.textContent = "The passwords don't match.");
-      closeModal(); resolve(a.value);
+      done = true; closeModal(); resolve(a.value);
     };
-    modal(h("h3", { text: titleText }), h("p", { class: "muted", text: hint }),
-      h("form", { class: "stack", onsubmit: (ev) => { ev.preventDefault(); go(); } }, a, twice ? b : null, e,
-        h("div", { class: "actions" }, h("button", { class: "primary", type: "submit", text: "OK" }),
-          h("button", { type: "button", text: "Cancel", onclick: () => { closeModal(); resolve(null); } }))));
+    modal(titleText, hint ? h("p", { text: hint }) : null,
+      h("form", { class: "stack", onsubmit: (ev) => { ev.preventDefault(); go(); } },
+        h("label", { for: "askA", text: "Password" }), a,
+        twice ? h("label", { for: "askB", text: "Type it again" }) : null, twice ? b : null, e,
+        h("div", { class: "buttons" }, h("button", { class: "default", type: "submit", text: "OK" }),
+          h("button", { type: "button", text: "Cancel", onclick: () => closeModal() }))));
+    modal.onClose = () => { if (!done) resolve(null); };
     a.focus();
   });
 }
@@ -266,7 +341,7 @@ async function doExport() {
   try {
     const b64 = await invoke("export_vault", { password: pw });
     await T.fs.writeFile(path, Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)));
-    toast("Exported. Open it with lockDown on your other device.", 4000);
+    toast("Exported. Import it with lockDown on your other device.", 4000);
   } catch (e) { toast("Export failed: " + e, 5000); }
 }
 
@@ -293,25 +368,54 @@ async function doChangePassword() {
   catch (e) { toast(String(e), 5000); }
 }
 
-$("settingsBtn").addEventListener("click", () => modal(
-  h("h3", { text: "Settings" }),
+$("tpExport").addEventListener("click", (e) => { e.preventDefault(); doExport(); });
+$("tpImport").addEventListener("click", (e) => { e.preventDefault(); doImport(); });
+$("tpPassword").addEventListener("click", (e) => { e.preventDefault(); doChangePassword(); });
+$("tpLock").addEventListener("click", (e) => { e.preventDefault(); lockNow(); });
+$("settingsBtn").addEventListener("click", () => modal("Tools",
   h("div", { class: "menu" },
-    h("button", { text: "⬆️  Export to a file (for another device)", onclick: () => { closeModal(); doExport(); } }),
-    h("button", { text: "⬇️  Import a file", onclick: () => { closeModal(); doImport(); } }),
-    h("button", { text: "🔑  Change master password", onclick: () => { closeModal(); doChangePassword(); } })),
-  h("p", { class: "tiny muted", text:
+    h("button", { onclick: () => { closeModal(); doExport(); } }, icon("export", 32), "Export to a file, for another device"),
+    h("button", { onclick: () => { closeModal(); doImport(); } }, icon("import", 32), "Import a file"),
+    h("button", { onclick: () => { closeModal(); doChangePassword(); } }, icon("key", 32), "Change master password")),
+  h("p", { class: "note", text:
     "How your data is protected: your master password goes through Argon2id (1 GiB of memory on desktop, 256 MiB on phones), " +
     "then everything is sealed twice, by XChaCha20-Poly1305 and AES-256-GCM-SIV, with separate keys. All symmetric, so " +
     "quantum attacks on RSA and elliptic curves don't apply. Names, notes and sizes are hidden too." })));
 
 // ------------------------------------------------------------------ auto-lock
-async function lockNow() { await invoke("lock"); closeModal(); await showLock(); }
+async function lockNow() { clearTimeout(bumpIdle.t); await invoke("lock"); closeModal(); await showLock(); }
 $("lockNow").addEventListener("click", lockNow);
-function bumpIdle() { clearTimeout(bumpIdle.t); bumpIdle.t = setTimeout(lockNow, AUTO_LOCK_MS); }
+function bumpIdle() { clearTimeout(bumpIdle.t); bumpIdle.at = Date.now() + AUTO_LOCK_MS; bumpIdle.t = setTimeout(lockNow, AUTO_LOCK_MS); showCountdown(); }
+// The status bar counts down to the auto-lock.
+function showCountdown() {
+  if ($("vaultScreen").classList.contains("hidden")) return;
+  const s = Math.max(0, Math.ceil((bumpIdle.at - Date.now()) / 1000));
+  $("stLock").textContent = `Locks in ${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+setInterval(showCountdown, 1000);
 for (const ev of ["pointerdown", "keydown", "wheel", "touchstart"]) document.addEventListener(ev, () => { if (!$("vaultScreen").classList.contains("hidden")) bumpIdle(); }, { passive: true });
 document.addEventListener("visibilitychange", () => {
   clearTimeout(lockNow.hidden);
   if (document.hidden && !$("vaultScreen").classList.contains("hidden")) lockNow.hidden = setTimeout(lockNow, HIDDEN_LOCK_MS);
 });
 
-showLock();
+// ------------------------------------------------------------------ the window frame
+const win = T.window.getCurrentWindow();
+$("winMin").addEventListener("click", () => win.minimize());
+$("winMax").addEventListener("click", () => win.toggleMaximize());
+$("winClose").addEventListener("click", () => win.close());
+$("turnOff").addEventListener("click", () => invoke("quit"));
+
+// ------------------------------------------------------------------ start-up: the boot screen, then the welcome screen
+paintIcons();
+(async function start() {
+  const boot = $("boot");
+  let skip;
+  const skipped = new Promise((r) => { skip = r; });
+  boot.addEventListener("pointerdown", () => skip()); document.addEventListener("keydown", () => skip(), { once: true });
+  await Promise.race([new Promise((r) => setTimeout(r, 2400)), skipped]);
+  boot.classList.add("out");
+  await new Promise((r) => setTimeout(r, 400));
+  boot.classList.add("hidden");
+  await showLock();
+})();

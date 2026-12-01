@@ -19,6 +19,14 @@ vault security. **Experimental: not audited, don't trust it with anything you ca
 Tests: `cargo test --release -p lockdown-core` (16 attack tests: wrong keys, every flipped byte, truncation,
 downgraded settings, export/import merging) and `python tests/e2e_desktop.py` (drives the real desktop window).
 
+## Look
+
+Themed after a 2001 desktop: a start-up screen, a welcome screen to unlock, and an Explorer-style window with a task
+pane, notification balloons and an auto-lock countdown in the status bar. The window draws its own title bar.
+Controls come from [XP.css](https://github.com/botoxparty/XP.css) (MIT, vendored in `app/ui/vendor/` with its
+license); the icons are drawn for lockDown. The redesign followed the checks in
+[unslop](https://github.com/heydamir/unslop) by Damir Sokolovsky (CC BY 4.0): no emoji, one spacing grid, plain copy.
+
 ## Known weaknesses (being worked on, see [RESEARCH.md](RESEARCH.md))
 
 - **Secrets pass through the webview's JavaScript** when typed, revealed or edited. JS strings can't be wiped,

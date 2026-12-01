@@ -4,51 +4,139 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>lockDown</title>
+  <link rel="stylesheet" href="vendor/xp.css">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <!-- Create / unlock -->
-  <section id="lockScreen" class="lock hidden">
-    <div class="lockCard">
-      <div class="logo">🔐</div>
-      <h1>lockDown</h1>
-      <p id="lockHint" class="muted"></p>
-      <form id="lockForm" autocomplete="off">
-        <input id="pw1" type="password" placeholder="Master password" autocomplete="off" spellcheck="false">
-        <input id="pw2" type="password" placeholder="Repeat master password" class="hidden" autocomplete="off">
-        <div id="strength" class="strength hidden"><div class="bar"><i></i></div><span></span></div>
-        <button id="lockBtn" type="submit" class="primary"></button>
-        <p id="lockErr" class="err"></p>
-      </form>
-      <p class="tiny muted">Argon2id → XChaCha20-Poly1305 → AES-256-GCM-SIV. Nothing leaves this device.</p>
+<div class="window app" id="app">
+  <!-- The window's own title bar (the app draws its frame): drag to move, double-click to maximize -->
+  <div class="title-bar" data-tauri-drag-region>
+    <div class="title-bar-text" id="winTitle" data-tauri-drag-region>lockDown</div>
+    <div class="title-bar-controls">
+      <button aria-label="Minimize" id="winMin"></button>
+      <button aria-label="Maximize" id="winMax"></button>
+      <button aria-label="Close" id="winClose"></button>
     </div>
-  </section>
+  </div>
 
-  <!-- The vault -->
-  <section id="vaultScreen" class="vault hidden">
-    <header class="top">
-      <input id="search" type="search" placeholder="Search" autocomplete="off">
-      <button id="newBtn" class="primary" title="New item">＋ New</button>
-      <button id="settingsBtn" class="icon" title="Settings">⚙️</button>
-      <button id="lockNow" class="icon" title="Lock">🔒</button>
-    </header>
-    <nav id="tabs" class="tabs">
-      <button data-tab="all" class="on">All</button>
-      <button data-tab="login">Logins</button>
-      <button data-tab="note">Notes</button>
-      <button data-tab="identity">Identities</button>
-      <button data-tab="fav">★</button>
-    </nav>
-    <div class="panes">
-      <ul id="list" class="list"></ul>
-      <article id="detail" class="detail"><p class="muted center">Pick an item, or make a new one.</p></article>
-    </div>
-  </section>
+  <div class="screens">
+    <!-- Start-up -->
+    <section id="boot" class="boot">
+      <div class="bootMark">
+        <span class="bootLogo" data-icon="lock" data-size="72"></span>
+        <div class="wordmark">lock<b>Down</b><sup>PQ</sup></div>
+      </div>
+      <div class="bootBar" role="progressbar" aria-label="Starting"><i></i><i></i><i></i></div>
+      <div class="bootFoot"><span>Post-quantum password vault</span><span>Argon2id · XChaCha20-Poly1305 · AES-256-GCM-SIV</span></div>
+    </section>
 
-  <!-- Dialogs -->
-  <div id="modal" class="modalBack hidden"><div class="modal" id="modalBody"></div></div>
-  <div id="toast" class="toast hidden"></div>
+    <!-- Create / unlock: the welcome screen -->
+    <section id="lockScreen" class="welcome hidden">
+      <div class="wTop" data-tauri-drag-region></div>
+      <div class="wMid">
+        <div class="wLeft">
+          <span class="wLogo" data-icon="lock" data-size="64"></span>
+          <div class="wordmark">lock<b>Down</b><sup>PQ</sup></div>
+          <p id="lockHint"></p>
+        </div>
+        <div class="wDivider"></div>
+        <div class="wRight">
+          <form id="lockForm" class="tile" autocomplete="off">
+            <span class="tilePic" data-icon="lock" data-size="44"></span>
+            <div class="tileBody">
+              <div class="tileName" id="tileName">My vault</div>
+              <label class="tileLabel" for="pw1" id="pw1Label">Type your master password</label>
+              <div class="tileRow">
+                <input id="pw1" type="password" autocomplete="off" spellcheck="false">
+                <button id="lockBtn" type="submit" class="go" title="Unlock"><span data-icon="go" data-size="26"></span><span class="sr" id="lockBtnText">Unlock</span></button>
+              </div>
+              <div id="pw2Row" class="hidden">
+                <label class="tileLabel" for="pw2">Type it again</label>
+                <input id="pw2" type="password" autocomplete="off" spellcheck="false">
+              </div>
+              <div id="strength" class="strength hidden"><progress max="100" value="0"></progress><span></span></div>
+              <p id="lockErr" class="balloon" role="alert"></p>
+            </div>
+          </form>
+          <div id="unlocking" class="unlocking hidden">welcome</div>
+        </div>
+      </div>
+      <div class="wBottom">
+        <button id="turnOff" class="turnOff" type="button"><span data-icon="power" data-size="24"></span>Turn off lockDown</button>
+        <p>Locks itself after 5 minutes idle.<br>Nothing you store leaves this device.</p>
+      </div>
+    </section>
 
-  <script src="app.js"></script>
+    <!-- The vault -->
+    <section id="vaultScreen" class="vault hidden">
+      <div class="toolbar">
+        <button id="newBtn" class="tb" title="New item"><span data-icon="plus" data-size="20"></span><span class="tbLabel">New</span></button>
+        <span class="tbSep"></span>
+        <label class="tbSearch"><span data-icon="search" data-size="16"></span><input id="search" type="search" placeholder="Search" autocomplete="off" spellcheck="false"></label>
+        <span class="tbSep"></span>
+        <button id="settingsBtn" class="tb" title="Tools"><span data-icon="tools" data-size="20"></span><span class="tbLabel">Tools</span></button>
+        <button id="lockNow" class="tb" title="Lock"><span data-icon="lock" data-size="20"></span><span class="tbLabel">Lock</span></button>
+      </div>
+      <div class="explorer">
+        <aside class="taskpane">
+          <div class="tp">
+            <div class="tpHead">Vault tasks</div>
+            <div class="tpBody">
+              <a href="#" data-new="login"><span data-icon="key"></span>New login</a>
+              <a href="#" data-new="note"><span data-icon="note"></span>New note</a>
+              <a href="#" data-new="identity"><span data-icon="identity"></span>New identity</a>
+            </div>
+          </div>
+          <div class="tp">
+            <div class="tpHead">Show</div>
+            <nav class="tpBody" id="tabs">
+              <a href="#" data-tab="all" class="on"><span data-icon="all"></span>All items</a>
+              <a href="#" data-tab="login"><span data-icon="key"></span>Logins</a>
+              <a href="#" data-tab="note"><span data-icon="note"></span>Notes</a>
+              <a href="#" data-tab="identity"><span data-icon="identity"></span>Identities</a>
+              <a href="#" data-tab="fav"><span data-icon="star"></span>Favourites</a>
+            </nav>
+          </div>
+          <div class="tp">
+            <div class="tpHead">Other devices</div>
+            <div class="tpBody">
+              <a href="#" id="tpExport"><span data-icon="export"></span>Export to a file</a>
+              <a href="#" id="tpImport"><span data-icon="import"></span>Import a file</a>
+            </div>
+          </div>
+          <div class="tp">
+            <div class="tpHead">Security</div>
+            <div class="tpBody">
+              <a href="#" id="tpPassword"><span data-icon="key"></span>Change master password</a>
+              <a href="#" id="tpLock"><span data-icon="lock"></span>Lock now</a>
+            </div>
+          </div>
+        </aside>
+        <div class="panes">
+          <ul id="list" class="list"></ul>
+          <article id="detail" class="detail"></article>
+        </div>
+      </div>
+      <div class="status-bar">
+        <p class="status-bar-field" id="stCount"></p>
+        <p class="status-bar-field" id="stLock"></p>
+        <p class="status-bar-field">Encrypted on this device</p>
+      </div>
+    </section>
+  </div>
+</div>
+
+<!-- Dialogs and balloons -->
+<div id="modal" class="modalBack hidden">
+  <div class="window dialog">
+    <div class="title-bar"><div class="title-bar-text" id="modalTitle"></div>
+      <div class="title-bar-controls"><button aria-label="Close" id="modalClose"></button></div></div>
+    <div class="window-body" id="modalBody"></div>
+  </div>
+</div>
+<div id="toast" class="toast hidden" role="status"><span data-icon="info" data-size="16"></span><div><b>lockDown</b><span id="toastText"></span></div></div>
+
+<script src="icons.js"></script>
+<script src="app.js"></script>
 </body>
 </html>

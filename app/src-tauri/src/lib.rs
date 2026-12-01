@@ -245,6 +245,13 @@ fn delete_item(s: State<AppState>, id: String) -> Res<()> {
     })
 }
 
+/// "Turn off lockDown": drops the vault (wiping its keys) and quits.
+#[tauri::command]
+fn quit(app: AppHandle, s: State<AppState>) {
+    lock(s);
+    app.exit(0);
+}
+
 #[tauri::command]
 fn generate(length: usize, symbols: bool) -> String {
     generate_password(length, symbols).to_string()
@@ -307,7 +314,8 @@ pub fn run() {
             delete_item,
             generate,
             export_vault,
-            import_vault
+            import_vault,
+            quit
         ])
         .run(tauri::generate_context!())
         .expect("error while running lockDown");
