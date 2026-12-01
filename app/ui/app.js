@@ -344,33 +344,48 @@ async function editItem(id, kindName) {
     : { id: "", kind: kindName, title: "", favorite: false, fields: KINDS[kindName].fields.map(([name, secret]) => ({ name, value: "", secret })) };
   const title = h("input", { type: "text", value: it.title, placeholder: "Title", id: "editTitle" });
   const box = h("div");
-  const row = (f) => {
+  // A field's name is fixed once it exists; only a field added with "Add a field" gets a name box, so it can be
+  // named before saving.
+  const row = (f, custom = false) => {
     const multi = MULTILINE.has(f.name);
     const val = multi ? h("textarea", { placeholder: f.name }) : h("input", { type: isSecretName(f.name) ? "password" : "text", placeholder: f.name, spellcheck: "false", autocomplete: "off" });
     val.value = f.value;
-    const name = h("input", { type: "text", class: "nm", value: f.name, placeholder: "Field name", title: "Field name" });
+    const name = custom ? h("input", { type: "text", class: "nm", value: f.name, placeholder: "Field name", title: "Field name" })
+      : h("div", { class: "nm label", text: f.name });
+    const readName = () => (custom ? name.value : f.name).trim();
     const tools = h("div", { class: "tools" });
     if (isSecretName(f.name) && !multi) {
       tools.append(iconBtn("eye", "Show or hide", () => { val.type = val.type === "password" ? "text" : "password"; }));
       tools.append(iconBtn("dice", "Generate a password", () => genInto(val)));
     }
-    tools.append(iconBtn("remove", "Remove this field", () => el.remove()));
+    tools.append(iconBtn("remove", "Remove this field", () => { el.remove(); syncEmail(); }));
     const el = h("div", { class: "efield" }, name, val, tools);
-    el.read = () => ({ name: name.value.trim(), value: val.value, secret: isSecretName(name.value) });
+    el.fieldName = readName;
+    el.read = () => ({ name: readName(), value: val.value, secret: isSecretName(readName()) });
     return el;
   };
   for (const f of it.fields) box.append(row(f));
+  // Logins: a small + under Username adds an Email field right below it, when there isn't one yet.
+  const has = (n) => [...box.children].some((e) => e.fieldName && e.fieldName().toLowerCase() === n);
+  const addEmail = h("button", { type: "button", class: "small addEmail", title: "Add an email", "aria-label": "Add an email", text: "+",
+    onclick: () => { const r = row({ name: "Email", value: "", secret: false }); addEmail.after(r); syncEmail(); r.querySelector("input").focus(); } });
+  function syncEmail() {
+    addEmail.remove();
+    const user = [...box.children].find((e) => e.fieldName && e.fieldName().toLowerCase() === "username");
+    if (it.kind === "login" && user && !has("email")) user.after(addEmail);
+  }
+  syncEmail();
   $("detail").replaceChildren(
     backBtn(),
     h("div", { class: "edit" },
       h("h2", { text: (id ? "Edit " : "New ") + KINDS[it.kind].label.toLowerCase() }),
       h("div", { class: "titleRow" }, h("label", { for: "editTitle", text: "Title" }), title),
       h("fieldset", {}, h("legend", { text: "Fields" }), box,
-        h("button", { type: "button", text: "Add a field", onclick: () => box.append(row({ name: "", value: "", secret: false })) })),
+        h("button", { type: "button", text: "Add a field", onclick: () => { const r = row({ name: "", value: "", secret: false }, true); box.append(r); r.querySelector(".nm").focus(); } })),
       h("div", { class: "actions" },
         h("button", { class: "default", text: "Save", onclick: async () => {
           it.title = title.value.trim() || "(untitled)";
-          it.fields = [...box.children].map((e) => e.read()).filter((f) => f.name || f.value);
+          it.fields = [...box.children].filter((e) => e.read).map((e) => e.read()).filter((f) => f.name || f.value);
           const newId = await invoke("save_item", { item: it });
           await refresh(); openItem(newId); toast("Saved.");
         } }),

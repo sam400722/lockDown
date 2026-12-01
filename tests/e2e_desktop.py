@@ -63,8 +63,18 @@ try:
         page.fill(".efield input[placeholder=Username]", "sam@example.com")
         page.fill(".efield input[placeholder=Password]", SECRET)
         page.fill(".efield input[placeholder=Website]", "https://bank.example")
+        check(page.locator(".efield input.nm").count() == 0, "field names are fixed labels, not editable")
+        page.click(".edit .addEmail")
+        check(page.evaluate("[...document.querySelectorAll('.efield .nm')].map(e => e.textContent).slice(0, 2).join()") == "Username,Email",
+              "the + under Username adds an Email field right below it")
+        check(page.locator(".edit .addEmail").count() == 0, "the + goes away once there's an Email field")
+        page.fill(".efield input[placeholder=Email]", "sam.mail@example.com")
+        page.click(".edit button:has-text('Add a field')")
+        check(page.locator(".efield input.nm").count() == 1, "a field added with 'Add a field' can be named")
         page.click(".edit button:has-text('Save')")
         page.wait_for_selector(".list li:has-text('Example Bank')")
+        page.wait_for_selector(".detail .val:has-text('sam.mail@example.com')")
+        check(True, "the email is saved with the login")
         # New note and identity
         page.click("#newBtn"); page.click("#modalBody button:has-text('Note')")
         page.fill(".edit input[placeholder=Title]", "Wifi"); page.fill(".efield textarea", "router pw is on the fridge")
