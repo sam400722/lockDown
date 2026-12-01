@@ -33,7 +33,12 @@ struct AppState {
     /// The app's data folder: the vault, its backup, `vault.seen` and `keyfile.json` live here.
     dir: PathBuf,
     path: PathBuf,
+    /// A second folder on this PC (Windows: the *local*, non-roaming app data, while `dir` is roaming), holding
+    /// another record of the newest save seen, so restoring or syncing `dir` alone can't roll the vault back.
+    local_dir: PathBuf,
     vault: Mutex<Option<Vault>>,
+    /// The key file the vault was unlocked with: a third save record is kept next to it (often on a USB stick).
+    key_path: Mutex<Option<PathBuf>>,
 }
 
 type Res<T> = Result<T, String>;
@@ -56,38 +61,103 @@ fn bak_path(path: &Path) -> PathBuf {
     path.with_extension("lockdown.bak")
 }
 
-/// Where this device remembers the newest save of its vault it has seen, for the rollback check.
+// ---------------------------------------------------------------------------------------------- rollback records
+//
+// The newest save of each vault this device has seen is recorded in up to three places, and the rollback check
+// uses the highest (RESEARCH.md 4, "rollback"):
+//
+// 1. `vault.seen` next to the vault;
+// 2. `vaults.seen` in a second folder on this PC (the local app data; the vault lives in the roaming one);
+// 3. `<key file>.ldseen` next to the key file, usually on a USB stick.
+//
+// Putting back an old vault now needs all three put back (or deleted) together, the USB stick included. Each file
+// holds a list of {vault id, save number}; neither is secret. Records only ever go up.
+
+/// Record 1: next to the vault.
 fn seen_path(path: &Path) -> PathBuf {
     path.with_extension("seen")
 }
 
-fn read_seen(path: &Path) -> Option<Seen> {
-    serde_json::from_slice(&std::fs::read(seen_path(path)).ok()?).ok()
+/// Record 3: next to the key file.
+fn key_seen_path(key_file: &Path) -> PathBuf {
+    key_file.with_extension("ldseen")
 }
 
-fn write_seen(path: &Path, v: &Vault) -> Res<()> {
-    std::fs::write(seen_path(path), serde_json::to_vec(&v.seen()).map_err(err)?).map_err(err)
+/// Every record file for this vault, the key file's if it's known.
+fn seen_files(s: &AppState, key_file: Option<&Path>) -> Vec<PathBuf> {
+    let mut v = vec![seen_path(&s.path), s.local_dir.join("vaults.seen")];
+    v.extend(key_file.map(key_seen_path));
+    v
+}
+
+/// The records in one file. Older versions wrote a single record, not a list.
+fn read_seen_file(p: &Path) -> Vec<Seen> {
+    let Ok(b) = std::fs::read(p) else { return Vec::new() };
+    serde_json::from_slice::<Vec<Seen>>(&b)
+        .or_else(|_| serde_json::from_slice::<Seen>(&b).map(|s| vec![s]))
+        .unwrap_or_default()
+}
+
+/// The newest save of vault `id` recorded in any of `files`.
+fn newest_seen(files: &[PathBuf], id: &str) -> Option<Seen> {
+    files.iter().flat_map(|f| read_seen_file(f)).filter(|s| s.vault_id == id).max_by_key(|s| s.generation)
+}
+
+/// Raises the record for this vault in one file (never lowers it), keeping other vaults' records.
+fn write_seen_file(p: &Path, now: &Seen) -> Res<()> {
+    let mut list = read_seen_file(p);
+    match list.iter_mut().find(|s| s.vault_id == now.vault_id) {
+        Some(s) if s.generation >= now.generation => return Ok(()),
+        Some(s) => s.generation = now.generation,
+        None => list.push(now.clone()),
+    }
+    std::fs::write(p, serde_json::to_vec(&list).map_err(err)?).map_err(err)
+}
+
+/// Records the vault's current save everywhere. The record next to the vault must succeed (as before); the
+/// others are best effort, since the USB stick may have been unplugged or be read-only.
+fn record_seen(files: &[PathBuf], v: &Vault) -> Res<()> {
+    let now = v.seen();
+    for (i, f) in files.iter().enumerate() {
+        let r = write_seen_file(f, &now);
+        if i == 0 {
+            r?;
+        }
+    }
+    Ok(())
+}
+
+/// The rollback check against every record. Also says whether there was no record at all of a vault that has
+/// been saved before: not refused (it may just have been moved to this PC), but worth telling the user.
+fn check_rollback(files: &[PathBuf], v: &Vault) -> Res<Option<String>> {
+    let seen = newest_seen(files, &v.seen().vault_id);
+    v.check_rollback(seen.as_ref()).map_err(err)?;
+    Ok((seen.is_none() && v.seen().generation > 1).then(|| {
+        "This PC has no record of this vault yet. If you didn't just copy it here, make sure it's your newest copy.".into()
+    }))
 }
 
 /// Writes the next version of the vault safely: to a temporary file first, keeping the previous version as
 /// `.bak`, so a crash or full disk mid-write can never leave you with a broken vault. Then records the new save
-/// number for the rollback check.
-fn save(path: &Path, v: &mut Vault) -> Res<()> {
+/// number in every rollback record.
+fn save(s: &AppState, v: &mut Vault) -> Res<()> {
+    let path = &s.path;
     let tmp = path.with_extension("lockdown.tmp");
     std::fs::write(&tmp, v.next_bytes()).map_err(err)?;
     if path.exists() {
         std::fs::copy(path, bak_path(path)).map_err(err)?;
     }
     std::fs::rename(&tmp, path).map_err(err)?;
-    write_seen(path, v)
+    let key_path = s.key_path.lock().map_err(err)?.clone();
+    record_seen(&seen_files(s, key_path.as_deref()), v)
 }
 
 /// Saves, then makes the backup a copy of the new file too. Used whenever the old file must not survive: after a
 /// password change (it would open with the old password) and after the upgrade from v0.1 (it would open without
 /// the key file). Honest limit: SSDs and file systems can keep old blocks around; overwriting doesn't erase them.
-fn save_replacing_backup(path: &Path, v: &mut Vault) -> Res<()> {
-    save(path, v)?;
-    std::fs::copy(path, bak_path(path)).map_err(err)?;
+fn save_replacing_backup(s: &AppState, v: &mut Vault) -> Res<()> {
+    save(s, v)?;
+    std::fs::copy(&s.path, bak_path(&s.path)).map_err(err)?;
     Ok(())
 }
 
@@ -239,7 +309,8 @@ async fn create_vault(app: AppHandle, password: String, key_file_path: String) -
         let kf_path = PathBuf::from(key_file_path);
         write_key_file(&s.dir, &kf_path, &kf)?;
         let mut v = Vault::create(password.as_bytes(), &kf, kdf()).map_err(err)?;
-        save(&s.path, &mut v)?;
+        *s.key_path.lock().map_err(err)? = Some(kf_path.clone());
+        save(s, &mut v)?;
         remember_key_file(&s.dir, &kf_path, &kf)?;
         *s.vault.lock().map_err(err)? = Some(v);
         Ok(())
@@ -248,7 +319,8 @@ async fn create_vault(app: AppHandle, password: String, key_file_path: String) -
 }
 
 #[tauri::command]
-async fn unlock(app: AppHandle, password: String, key_file_path: String) -> Res<()> {
+/// Unlocks. Returns a notice for the user, if there is one (see [`check_rollback`]).
+async fn unlock(app: AppHandle, password: String, key_file_path: String) -> Res<Option<String>> {
     let password = Zeroizing::new(password);
     blocking(app, move |s| {
         let bytes = std::fs::read(&s.path).map_err(err)?;
@@ -259,15 +331,16 @@ async fn unlock(app: AppHandle, password: String, key_file_path: String) -> Res<
         let kf_path = PathBuf::from(key_file_path);
         let kf = read_key_file(&kf_path)?;
         let mut v = Vault::open(&bytes, password.as_bytes(), &kf, kdf()).map_err(err)?;
-        v.check_rollback(read_seen(&s.path).as_ref()).map_err(err)?;
+        let notice = check_rollback(&seen_files(s, Some(&kf_path)), &v)?;
+        *s.key_path.lock().map_err(err)? = Some(kf_path.clone());
         if v.needs_save() {
-            save(&s.path, &mut v)?;
+            save(s, &mut v)?;
         } else {
-            write_seen(&s.path, &v)?;
+            record_seen(&seen_files(s, Some(&kf_path)), &v)?;
         }
         remember_key_file(&s.dir, &kf_path, &kf)?;
         *s.vault.lock().map_err(err)? = Some(v);
-        Ok(())
+        Ok(notice)
     })
     .await
 }
@@ -276,7 +349,7 @@ async fn unlock(app: AppHandle, password: String, key_file_path: String) -> Res<
 /// re-encrypts as Paranoid, re-opens the result to check it, and replaces the backup so no copy that opens
 /// without the key file is left.
 #[tauri::command]
-async fn upgrade_vault(app: AppHandle, password: String, key_file_path: String) -> Res<()> {
+async fn upgrade_vault(app: AppHandle, password: String, key_file_path: String) -> Res<Option<String>> {
     let password = Zeroizing::new(password);
     blocking(app, move |s| {
         let bytes = std::fs::read(&s.path).map_err(err)?;
@@ -286,17 +359,19 @@ async fn upgrade_vault(app: AppHandle, password: String, key_file_path: String) 
         let kf = new_key_file();
         // Opening checks the password before anything is written.
         let mut v = Vault::open(&bytes, password.as_bytes(), &kf, kdf()).map_err(err)?;
-        v.check_rollback(read_seen(&s.path).as_ref()).map_err(err)?;
+        // A v0.1 vault has no key file yet, so only the records on this PC can be checked.
+        let notice = check_rollback(&seen_files(s, None), &v)?;
         let kf_path = PathBuf::from(key_file_path);
         write_key_file(&s.dir, &kf_path, &kf)?;
-        save_replacing_backup(&s.path, &mut v)?;
+        *s.key_path.lock().map_err(err)? = Some(kf_path.clone());
+        save_replacing_backup(s, &mut v)?;
         let check = Vault::open(&std::fs::read(&s.path).map_err(err)?, password.as_bytes(), &kf, kdf()).map_err(err)?;
         if check.items().len() != v.items().len() || file_version(&std::fs::read(&s.path).map_err(err)?) != Ok(CURRENT_VERSION) {
             return Err("the upgraded vault didn't check out; nothing was lost, the backup is untouched".into());
         }
         remember_key_file(&s.dir, &kf_path, &kf)?;
         *s.vault.lock().map_err(err)? = Some(v);
-        Ok(())
+        Ok(notice)
     })
     .await
 }
@@ -313,6 +388,9 @@ fn lock(s: State<AppState>) {
     if let Ok(mut g) = s.vault.lock() {
         *g = None;
     }
+    if let Ok(mut k) = s.key_path.lock() {
+        *k = None;
+    }
 }
 
 #[tauri::command]
@@ -323,7 +401,7 @@ async fn change_password(app: AppHandle, current: String, new: String) -> Res<()
         with_vault(s, |v| {
             Vault::open(&bytes, current.as_bytes(), v.key_file(), kdf()).map_err(|_| "the current password is wrong".to_string())?;
             v.change_password(new.as_bytes(), kdf()).map_err(err)?;
-            save_replacing_backup(&s.path, v)
+            save_replacing_backup(s, v)
         })
     })
     .await
@@ -400,7 +478,7 @@ fn save_item(s: State<AppState>, mut item: Item) -> Res<String> {
     }
     with_vault(&s, |v| {
         let id = v.upsert(item).map_err(err)?;
-        save(&s.path, v)?;
+        save(&s, v)?;
         Ok(id)
     })
 }
@@ -409,7 +487,7 @@ fn save_item(s: State<AppState>, mut item: Item) -> Res<String> {
 fn delete_item(s: State<AppState>, id: String) -> Res<()> {
     with_vault(&s, |v| {
         v.delete(&id).map_err(err)?;
-        save(&s.path, v)
+        save(&s, v)
     })
 }
 
@@ -442,7 +520,7 @@ async fn import_vault(app: AppHandle, data: String, password: String) -> Res<Mer
         let bytes = B64.decode(data).map_err(|_| "not a lockDown file".to_string())?;
         with_vault(s, |v| {
             let r = v.import(&bytes, password.as_bytes()).map_err(err)?;
-            save(&s.path, v)?;
+            save(s, v)?;
             Ok(r)
         })
     })
@@ -465,8 +543,28 @@ pub fn run() {
             if let Some(d) = std::env::var_os("LOCKDOWN_TEST_DIR") {
                 dir = d.into();
             }
+            #[allow(unused_mut)]
+            let mut local_dir = app.path().app_local_data_dir()?;
+            // Debug builds under test: never touch the real local folder either.
+            #[cfg(debug_assertions)]
+            if let Some(d) = std::env::var_os("LOCKDOWN_TEST_LOCAL_DIR") {
+                local_dir = d.into();
+            } else if std::env::var_os("LOCKDOWN_TEST_DIR").is_some() {
+                local_dir = dir.with_extension("local");
+            }
+            // If both resolve to one folder (some platforms), keep the second record in its own subfolder anyway.
+            if local_dir == dir {
+                local_dir = dir.join("local");
+            }
             std::fs::create_dir_all(&dir)?;
-            app.manage(AppState { path: dir.join("vault.lockdown"), dir, vault: Mutex::new(None) });
+            std::fs::create_dir_all(&local_dir)?;
+            app.manage(AppState {
+                path: dir.join("vault.lockdown"),
+                dir,
+                local_dir,
+                vault: Mutex::new(None),
+                key_path: Mutex::new(None),
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -509,39 +607,115 @@ mod tests {
         Vault::open(bytes, pw, &KF, Kdf::TEST)
     }
 
+    /// An app state in throwaway folders: the vault folder, the second (local) folder and a "USB stick".
+    fn state(name: &str) -> (AppState, PathBuf) {
+        let dir = temp_dir(name);
+        let local_dir = temp_dir(&format!("{name}-local"));
+        let usb = temp_dir(&format!("{name}-usb"));
+        let key = usb.join("k.ldkey");
+        let s = AppState { path: dir.join("vault.lockdown"), dir, local_dir, vault: Mutex::new(None), key_path: Mutex::new(Some(key.clone())) };
+        (s, key)
+    }
+
+    fn cleanup(s: &AppState, key: &Path) {
+        for d in [&s.dir, &s.local_dir, &key.parent().unwrap().to_path_buf()] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
     #[test]
     fn no_file_opens_with_the_old_password_after_a_change() {
-        let dir = temp_dir("bak");
-        let path = dir.join("vault.lockdown");
+        let (s, key) = state("bak");
+        let path = s.path.clone();
         let mut v = Vault::create(b"old password", &KF, Kdf::TEST).unwrap();
-        save(&path, &mut v).unwrap();
-        save(&path, &mut v).unwrap(); // now a .bak exists, under the old password
+        save(&s, &mut v).unwrap();
+        save(&s, &mut v).unwrap(); // now a .bak exists, under the old password
         assert!(open(&std::fs::read(bak_path(&path)).unwrap(), b"old password").is_ok());
 
         v.change_password(b"new password", Kdf::TEST).unwrap();
-        save_replacing_backup(&path, &mut v).unwrap();
+        save_replacing_backup(&s, &mut v).unwrap();
         for f in [path.clone(), bak_path(&path)] {
             let bytes = std::fs::read(&f).unwrap();
             assert!(open(&bytes, b"old password").is_err(), "{f:?} still opens with the old password");
             assert!(open(&bytes, b"new password").is_ok());
         }
-        let _ = std::fs::remove_dir_all(dir);
+        cleanup(&s, &key);
     }
 
     #[test]
     fn putting_back_an_old_vault_file_is_refused() {
-        let dir = temp_dir("rollback");
-        let path = dir.join("vault.lockdown");
+        let (s, key) = state("rollback");
         let mut v = Vault::create(b"pw", &KF, Kdf::TEST).unwrap();
-        save(&path, &mut v).unwrap();
-        let old = std::fs::read(&path).unwrap();
-        save(&path, &mut v).unwrap();
-        std::fs::write(&path, &old).unwrap(); // the attacker's swap
+        save(&s, &mut v).unwrap();
+        let old = std::fs::read(&s.path).unwrap();
+        save(&s, &mut v).unwrap();
+        std::fs::write(&s.path, &old).unwrap(); // the attacker's swap
 
-        let back = open(&std::fs::read(&path).unwrap(), b"pw").unwrap();
-        let e = back.check_rollback(read_seen(&path).as_ref()).unwrap_err();
-        assert!(e.to_string().contains("older than the one last opened"), "{e}");
-        let _ = std::fs::remove_dir_all(dir);
+        let back = open(&std::fs::read(&s.path).unwrap(), b"pw").unwrap();
+        let e = check_rollback(&seen_files(&s, Some(&key)), &back).unwrap_err();
+        assert!(e.contains("older than the one last opened"), "{e}");
+        cleanup(&s, &key);
+    }
+
+    #[test]
+    fn every_save_is_recorded_in_three_places() {
+        let (s, key) = state("three");
+        let mut v = Vault::create(b"pw", &KF, Kdf::TEST).unwrap();
+        save(&s, &mut v).unwrap();
+        save(&s, &mut v).unwrap();
+        let files = seen_files(&s, Some(&key));
+        assert_eq!(files.len(), 3);
+        for f in &files {
+            assert_eq!(read_seen_file(f), vec![v.seen()], "{f:?}");
+        }
+        assert!(files[1].starts_with(&s.local_dir) && files[2] == key_seen_path(&key));
+        cleanup(&s, &key);
+    }
+
+    #[test]
+    fn rolling_back_the_whole_vault_folder_is_caught_by_the_other_records() {
+        // The attacker restores the vault folder from an old backup: old vault *and* old vault.seen. The record
+        // in the local folder (or next to the key file) still knows better. Only if all three go back does it pass.
+        let (s, key) = state("folder");
+        let mut v = Vault::create(b"pw", &KF, Kdf::TEST).unwrap();
+        save(&s, &mut v).unwrap();
+        let (old_vault, old_seen) = (std::fs::read(&s.path).unwrap(), std::fs::read(seen_path(&s.path)).unwrap());
+        save(&s, &mut v).unwrap();
+        save(&s, &mut v).unwrap();
+        std::fs::write(&s.path, &old_vault).unwrap();
+        std::fs::write(seen_path(&s.path), &old_seen).unwrap();
+        let back = open(&old_vault, b"pw").unwrap();
+        for (label, files) in [
+            ("local folder", vec![seen_path(&s.path), s.local_dir.join("vaults.seen")]),
+            ("key file's drive", vec![seen_path(&s.path), key_seen_path(&key)]),
+        ] {
+            let e = check_rollback(&files, &back).unwrap_err();
+            assert!(e.contains("save 1, expected 3"), "{label}: {e}");
+        }
+        // With every record deleted the old copy opens, but the user is told there was no record.
+        for f in seen_files(&s, Some(&key)) {
+            std::fs::remove_file(f).unwrap();
+        }
+        let mut v2 = open(&old_vault, b"pw").unwrap();
+        v2.next_bytes(); // a vault saved more than once
+        assert!(check_rollback(&seen_files(&s, Some(&key)), &v2).unwrap().is_some_and(|n| n.contains("no record")));
+        cleanup(&s, &key);
+    }
+
+    #[test]
+    fn records_only_go_up_and_keep_other_vaults() {
+        let (s, key) = state("up");
+        let f = s.local_dir.join("vaults.seen");
+        let a = Seen { vault_id: "a".into(), generation: 5 };
+        write_seen_file(&f, &a).unwrap();
+        write_seen_file(&f, &Seen { vault_id: "b".into(), generation: 1 }).unwrap();
+        write_seen_file(&f, &Seen { vault_id: "a".into(), generation: 2 }).unwrap(); // lower: ignored
+        assert_eq!(newest_seen(&[f.clone()], "a"), Some(a));
+        assert_eq!(newest_seen(&[f.clone()], "b").unwrap().generation, 1);
+        // A single record, as older versions wrote vault.seen, still reads.
+        std::fs::write(&f, br#"{"vault_id":"c","generation":9}"#).unwrap();
+        assert_eq!(newest_seen(&[f], "c").unwrap().generation, 9);
+        cleanup(&s, &key);
     }
 
     #[test]

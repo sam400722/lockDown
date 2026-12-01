@@ -23,7 +23,9 @@ vault security. **Experimental: not audited, don't trust it with anything you ca
   Copying goes straight from Rust to the clipboard, which is cleared after 30 s. Auto-lock after 5 min idle or
   1 min in the background.
 - No network code. Everything stays on the device.
-- Refuses an older copy of the vault file put back in place of the current one (save counter sealed in the vault).
+- Refuses an older copy of the vault file put back in place of the current one: a save counter sealed in the vault
+  is checked against records in three places (next to the vault, in a second folder on the PC, and next to the key
+  file, usually on the USB stick), so putting back the whole vault folder is caught too.
 
 Tests: `run.bat test`, or separately `cargo test --release -p lockdown-core` (official test vectors for every layer,
 layer-ablation tests, wrong keys and key files, every flipped byte, rewritten headers, the v0.1 upgrade),
@@ -45,8 +47,8 @@ license); the icons are drawn for lockDown. The redesign followed the checks in
   so they can stay in memory until garbage collection, or longer. Wiping (zeroize) only covers the Rust side.
 - **The whole vault is decrypted in memory while unlocked**, not one field at a time.
 - **No keylogger defense**: the master password is typed on a normal keyboard.
-- **Rollback protection is local only**: an old copy of the vault file is refused, but the save counter it's
-  checked against (`vault.seen`) lives in the same folder, so someone who can replace both gets past it.
+- **Rollback protection is files, not hardware**: someone who can put back or delete all three save records
+  (including the one on the USB stick) gets an old copy past it; with no record at all, the app only warns.
 - **Old data can survive on the disk**: after a password change no *file* opens with the old password, but SSDs
   can keep old blocks.
 - The Android APK hasn't been tested on a real phone yet, and doesn't have Paranoid yet.

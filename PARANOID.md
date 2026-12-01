@@ -245,7 +245,8 @@ holding the file couldn't learn by trying a password themselves.
    the vault as version 2, re-opens it to check, and only then deletes the v1 file and replaces the `.bak`, so no
    copy that opens without the key file is left behind. Old v1 exports can still be imported; everything written
    afterwards is version 2.
-5. Rollback protection, the `.bak` handling and the auto-lock work as in v1.
+5. The `.bak` handling and the auto-lock work as in v1. Rollback protection checks the sealed save counter against
+   three records (next to the vault, in the local app data, next to the key file); see RESEARCH.md 5.
 
 ## 8. Security argument (sketch; the full write-up is a deliverable)
 

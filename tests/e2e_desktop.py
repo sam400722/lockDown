@@ -107,6 +107,9 @@ try:
 
         # The file on disk shows nothing
         raw = open(os.path.join(DATA, "vault.lockdown"), "rb").read()
+        raw_seen = open(os.path.join(DATA, "vault.seen"), "rb").read()
+        check(os.path.exists(DATA + ".local") and os.path.exists(KEYFILE[:-len("ldkey")] + "ldseen"),
+              "the newest save is also recorded in the local folder and next to the key file")
         check(all(s.encode() not in raw for s in [SECRET, "Example Bank", "sam@example.com", "fridge", "Sam Test"]), f"vault file ({len(raw)} bytes) reveals nothing")
         check(raw[:9] == b"LOCKDOWN\x03" and b'"mode":"paranoid"' in raw[:400], "the vault is format 3, Paranoid")
         check(kf[18:] not in raw, "the key file's secret isn't in the vault")
@@ -173,6 +176,12 @@ try:
         page.fill("#pw1", MASTER); page.click("#lockBtn")
         page.wait_for_selector("#lockErr:has-text('older than the one last opened')", timeout=30000)
         check(True, "an old copy of the vault file is refused on unlock")
+        # The whole vault folder put back (old vault and its old vault.seen): the other records still catch it
+        open(os.path.join(DATA, "vault.seen"), "wb").write(raw_seen)
+        page.evaluate("showLock()"); page.wait_for_selector("#kfRow:not(.hidden)")
+        page.fill("#pw1", MASTER); page.click("#lockBtn")
+        page.wait_for_selector("#lockErr:has-text('older than the one last opened')", timeout=30000)
+        check(True, "putting back the whole vault folder is refused too")
         page.screenshot(path=os.path.join(SCR, "ld_3_list.png"))
 finally:
     subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)

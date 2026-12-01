@@ -237,10 +237,11 @@ $("lockForm").addEventListener("submit", async (e) => {
   unlockingView(true);
   try {
     const cmd = { create: "create_vault", unlock: "unlock", upgrade: "upgrade_vault" }[mode];
-    await invoke(cmd, { password: pw, keyFilePath: kfPath });
+    const notice = await invoke(cmd, { password: pw, keyFilePath: kfPath });
     $("pw1").value = $("pw2").value = "";
     const fresh = mode !== "unlock";
     await showVault();
+    if (notice) toast(notice, 9000);
     if (fresh) await offerKeyFileCopy();
   } catch (err) {
     unlockingView(false);
