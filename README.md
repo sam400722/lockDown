@@ -45,7 +45,9 @@ license); the icons are drawn for lockDown. The redesign followed the checks in
 
 - **Secrets pass through the webview's JavaScript** when typed, revealed or edited. JS strings can't be wiped,
   so they can stay in memory until garbage collection, or longer. Wiping (zeroize) only covers the Rust side.
-- **The whole vault is decrypted in memory while unlocked**, not one field at a time.
+- **Passwords and keys are encrypted in memory while unlocked** (Windows `CryptProtectMemory`, key held by the OS)
+  and decrypted one at a time when used, but titles, usernames and notes stay readable in memory, and the JSON
+  parser's scratch buffers aren't wiped when the vault is opened or saved.
 - **No keylogger defense**: the master password is typed on a normal keyboard.
 - **Rollback protection is files, not hardware**: someone who can put back or delete all three save records
   (including the one on the USB stick) gets an old copy past it; with no record at all, the app only warns.

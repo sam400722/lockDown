@@ -14,8 +14,8 @@ fn login(title: &str, pw: &str) -> Item {
         kind: "login".into(),
         title: title.into(),
         fields: vec![
-            Field { name: "Username".into(), value: "sam".into(), secret: false },
-            Field { name: "Password".into(), value: pw.into(), secret: true },
+            Field::new("Username", "sam", false),
+            Field::new("Password", pw, true),
         ],
         favorite: false,
         created: 0,
@@ -72,7 +72,7 @@ fn vault_round_trip_is_version_3() {
     let items = v.items();
     assert_eq!(items.len(), 2);
     assert_eq!(items[0].title, "Email");
-    assert_eq!(items[0].fields[1].value, "hunter2");
+    assert_eq!(&*v.secret(&items[0].id, 1).unwrap(), "hunter2");
 }
 
 #[test]
@@ -198,7 +198,7 @@ fn change_password_keeps_items_and_the_key_file() {
 #[test]
 fn changing_the_password_replaces_the_vault_key() {
     let (mut v, _) = sample();
-    let old_vault_key = v.vault_key.clone();
+    let old_vault_key = v.vault_key.open_array::<64>();
     v.change_password(b"new password", T).unwrap();
     let bytes = v.to_bytes();
     // Someone holding the old vault key can't open the body saved after the change.
@@ -253,7 +253,7 @@ fn an_old_copy_of_the_vault_is_caught() {
 
 fn v1_data() -> VaultData {
     let (v, _) = sample();
-    VaultData { items: v.data.items.clone(), vault_id: String::new(), generation: 7 }
+    VaultData { items: v.plain_data().items.clone(), vault_id: String::new(), generation: 7 }
 }
 
 #[test]
@@ -309,7 +309,7 @@ fn export_and_import_between_two_devices() {
     let email = phone.items().iter().find(|i| i.title == "Email").unwrap().id.clone();
     let note = phone.items().iter().find(|i| i.title == "Safe code").unwrap().id.clone();
     let mut e = phone.get(&email).unwrap().clone();
-    e.fields[1].value = "new-pass".into();
+    e.fields[1].value = "new-pass".into(); // a new value replaces the sealed one
     phone.upsert(e).unwrap();
     phone.delete(&note).unwrap();
     let back = phone.export(b"transfer pw").unwrap();
@@ -317,12 +317,72 @@ fn export_and_import_between_two_devices() {
     assert_eq!((r.added, r.updated, r.deleted), (1, 1, 1));
     let titles: Vec<_> = pc.items().iter().map(|i| i.title.clone()).collect();
     assert_eq!(titles, ["Bank", "Email"]);
-    assert_eq!(pc.get(&email).unwrap().fields[1].value, "new-pass");
+    assert_eq!(&*pc.secret(&email, 1).unwrap(), "new-pass");
 
     // Importing the same file again changes nothing; an older copy never overwrites a newer edit.
     assert_eq!(pc.import(&back, b"transfer pw").unwrap().unchanged, 3);
     assert_eq!(pc.import(&file, b"transfer pw").unwrap().updated, 0);
-    assert_eq!(pc.get(&email).unwrap().fields[1].value, "new-pass");
+    assert_eq!(&*pc.secret(&email, 1).unwrap(), "new-pass");
+}
+
+// ---------------------------------------------------------------------------------------------- secrets in memory
+
+#[test]
+fn passwords_and_keys_are_sealed_in_memory_while_unlocked() {
+    let (_, bytes) = sample();
+    let v = open(&bytes, PW).unwrap();
+    let item = v.items()[0];
+    assert_eq!(item.title, "Email");
+    // The password isn't in the item at all: its value is empty and the sealed copy isn't the plaintext.
+    let pw = &item.fields[1];
+    assert!(pw.secret && pw.value.is_empty() && pw.has_value());
+    let raw = pw.sealed.as_ref().unwrap().raw();
+    assert!(!raw.windows(7).any(|w| w == b"hunter2"));
+    // Non-secret fields stay as they are.
+    assert_eq!(item.fields[0].value, "sam");
+    // Keys: none of the in-memory buffers is the key file.
+    assert!(!v.key_file.raw().windows(8).any(|w| w == &KF[..8]));
+    assert_eq!(*v.key_file(), KF);
+    // One field decrypts on demand; a wrong index or id gives nothing.
+    assert_eq!(&*v.secret(&item.id, 1).unwrap(), "hunter2");
+    assert_eq!(&*v.secret(&item.id, 0).unwrap(), "sam");
+    assert!(v.secret(&item.id, 9).is_none() && v.secret("nope", 1).is_none());
+}
+
+#[test]
+fn saving_an_item_without_its_password_keeps_the_password() {
+    // The edit form never receives the password: it sends the field back empty, which means "unchanged".
+    let (mut v, _) = sample();
+    let id = v.items()[0].id.clone();
+    let mut form = v.get(&id).unwrap().clone();
+    for f in &mut form.fields {
+        f.sealed = None; // what the page sends: plain JSON, no sealed values
+    }
+    form.fields.push(Field::new("Password", "", true)); // a second, new password field left empty
+    form.title = "Email (work)".into();
+    v.upsert(form.clone()).unwrap();
+    assert_eq!(&*v.secret(&id, 1).unwrap(), "hunter2", "the password survived an edit that didn't send it");
+    assert_eq!(&*v.secret(&id, 2).unwrap(), "", "a new empty password field stays empty");
+    let reopened = open(&v.to_bytes(), PW).unwrap();
+    assert_eq!(&*reopened.secret(&id, 1).unwrap(), "hunter2", "and it is saved");
+    // A new value replaces it.
+    form.fields[1].value = "changed".into();
+    v.upsert(form).unwrap();
+    assert_eq!(&*v.secret(&id, 1).unwrap(), "changed");
+}
+
+#[test]
+fn only_password_fields_are_secret_whatever_the_caller_says() {
+    let mut v = Vault::create(PW, &KF, T).unwrap();
+    let mut it = login("Site", "pw1");
+    it.fields.push(Field::new("Notes", "not secret", true)); // a caller claiming a note is secret
+    it.fields.push(Field::new("Wifi password", "pw2", false)); // ...or a password isn't
+    let id = v.upsert(it).unwrap();
+    let f = &v.get(&id).unwrap().fields;
+    assert_eq!(f.iter().map(|f| f.secret).collect::<Vec<_>>(), [false, true, false, true]);
+    assert_eq!(f[2].value, "not secret");
+    assert!(f[3].value.is_empty());
+    assert_eq!(&*v.secret(&id, 3).unwrap(), "pw2");
 }
 
 #[test]

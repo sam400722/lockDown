@@ -11,7 +11,7 @@ use std::sync::Mutex;
 
 use base64::Engine as _;
 use lockdown_core::{
-    decode_key_file, encode_key_file, file_version, generate_password, key_file_fingerprint, new_key_file, Field, Item,
+    decode_key_file, encode_key_file, file_version, generate_password, is_secret_name, key_file_fingerprint, new_key_file, Field, Item,
     Kdf, KeyFile, MergeReport, Seen, Vault, CURRENT_VERSION, KEY_FILE_LEN,
 };
 use serde::{Deserialize, Serialize};
@@ -22,12 +22,6 @@ use zeroize::Zeroizing;
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 const CLIPBOARD_CLEAR_SECS: u64 = 30;
 const KEY_FILE_EXT: &str = "ldkey";
-
-/// Only password fields are secret: hidden until revealed and never sent with the item list. Decided here, from
-/// the field's name, so the rule holds whatever the page sends and for items made by older versions.
-fn is_secret(name: &str) -> bool {
-    name.to_lowercase().contains("password")
-}
 
 struct AppState {
     /// The app's data folder: the vault, its backup, `vault.seen` and `keyfile.json` live here.
@@ -379,7 +373,7 @@ async fn upgrade_vault(app: AppHandle, password: String, key_file_path: String) 
 /// Saves a second copy of the key file somewhere else (never over an existing file).
 #[tauri::command]
 fn save_key_file_copy(s: State<AppState>, path: String) -> Res<()> {
-    with_vault(&s, |v| write_key_file(&s.dir, Path::new(&path), v.key_file()))
+    with_vault(&s, |v| write_key_file(&s.dir, Path::new(&path), &v.key_file()))
 }
 
 /// Drops the unlocked vault; its keys, key file and items are wiped from memory as it goes.
@@ -399,7 +393,7 @@ async fn change_password(app: AppHandle, current: String, new: String) -> Res<()
     blocking(app, move |s| {
         let bytes = std::fs::read(&s.path).map_err(err)?;
         with_vault(s, |v| {
-            Vault::open(&bytes, current.as_bytes(), v.key_file(), kdf()).map_err(|_| "the current password is wrong".to_string())?;
+            Vault::open(&bytes, current.as_bytes(), &v.key_file(), kdf()).map_err(|_| "the current password is wrong".to_string())?;
             v.change_password(new.as_bytes(), kdf()).map_err(err)?;
             save_replacing_backup(s, v)
         })
@@ -435,8 +429,9 @@ fn list_items(s: State<AppState>) -> Res<Vec<ItemView>> {
                     .fields
                     .iter()
                     .map(|f| {
-                        let secret = is_secret(&f.name);
-                        Field { name: f.name.clone(), value: if secret { String::new() } else { f.value.clone() }, secret }
+                        // Passwords are sealed in the vault, so their value is already empty here.
+                        let secret = is_secret_name(&f.name);
+                        Field::new(f.name.clone(), if secret { String::new() } else { f.value.clone() }, secret)
                     })
                     .collect(),
             })
@@ -444,7 +439,8 @@ fn list_items(s: State<AppState>) -> Res<Vec<ItemView>> {
     })
 }
 
-/// The whole item, secrets included, for the edit form.
+/// The whole item for the edit form, passwords left empty: saving a password field empty keeps its password
+/// (Vault::upsert), so the form never needs to see one.
 #[tauri::command]
 fn get_item(s: State<AppState>, id: String) -> Res<Item> {
     with_vault(&s, |v| v.get(&id).cloned().ok_or_else(|| "no such item".into()))
@@ -453,7 +449,7 @@ fn get_item(s: State<AppState>, id: String) -> Res<Item> {
 #[tauri::command]
 fn reveal(s: State<AppState>, id: String, field: usize) -> Res<String> {
     with_vault(&s, |v| {
-        v.get(&id).and_then(|i| i.fields.get(field)).map(|f| f.value.clone()).ok_or_else(|| "no such field".into())
+        v.secret(&id, field).map(|s| s.to_string()).ok_or_else(|| "no such field".into())
     })
 }
 
@@ -474,7 +470,7 @@ fn copy_field(app: AppHandle, s: State<AppState>, id: String, field: usize) -> R
 #[tauri::command]
 fn save_item(s: State<AppState>, mut item: Item) -> Res<String> {
     for f in &mut item.fields {
-        f.secret = is_secret(&f.name);
+        f.secret = is_secret_name(&f.name);
     }
     with_vault(&s, |v| {
         let id = v.upsert(item).map_err(err)?;

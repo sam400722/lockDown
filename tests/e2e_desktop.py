@@ -103,6 +103,16 @@ try:
         time.sleep(0.5)
         clip = subprocess.run(["powershell", "-NoProfile", "-Command", "Get-Clipboard"], capture_output=True, text=True).stdout.strip()
         check(clip == SECRET, "copy puts the password on the clipboard")
+        # Editing: the form never receives the password, and saving without typing one keeps it
+        page.click(".detail button:has-text('Edit')")
+        page.wait_for_selector(".efield input[placeholder^='Unchanged']")
+        got = page.evaluate("window.__TAURI__.core.invoke('list_items').then(l => window.__TAURI__.core.invoke('get_item', {id: l.find(i => i.title === 'Example Bank').id}))")
+        check(SECRET not in str(got), "the edit form's data doesn't carry the password")
+        page.click(".edit button:has-text('Save')")
+        page.wait_for_selector(".detail .field:has-text('Password')")
+        page.click(".detail .field:has-text('Password') button[title=Show]")
+        page.wait_for_selector(f".detail .val:has-text('{SECRET}')")
+        check(True, "saving the form without typing a password keeps it")
         page.screenshot(path=os.path.join(SCR, "ld_2_item.png"))
 
         # The file on disk shows nothing

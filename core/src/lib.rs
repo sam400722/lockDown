@@ -25,6 +25,7 @@
 pub mod cascade;
 pub mod crypto;
 mod legacy;
+pub mod memory;
 pub mod paranoid;
 
 use base64::Engine as _;
@@ -34,6 +35,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 pub use cascade::Format;
 pub use crypto::KdfParams;
 use crypto::random_bytes;
+use memory::Protected;
 pub use paranoid::{decode_key_file, encode_key_file, key_file_fingerprint, new_key_file, KeyFile, ScryptParams, KEY_FILE_LEN};
 use paranoid::{KdfSettings, Roots};
 
@@ -65,13 +67,57 @@ pub enum Error {
 
 // ---------------------------------------------------------------------------------------------- items
 
+/// Only password fields are secret: hidden until revealed, never sent with the item list, and kept encrypted in
+/// memory while the vault is unlocked. Decided from the field's name, so the rule holds whatever a caller sends and
+/// for items made by older versions.
+pub fn is_secret_name(name: &str) -> bool {
+    name.to_lowercase().contains("password")
+}
+
 /// One labelled value of an item, e.g. "Password". Secret fields are hidden in lists until revealed.
+///
+/// Inside an unlocked [`Vault`], a secret field's `value` is empty and the value is held in `sealed`, encrypted in
+/// memory (memory.rs); [`Vault::secret`] decrypts one when it's needed. `sealed` is never serialized.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Zeroize)]
 pub struct Field {
     pub name: String,
     pub value: String,
     #[serde(default)]
     pub secret: bool,
+    #[serde(skip)]
+    #[zeroize(skip)]
+    pub(crate) sealed: Option<Protected>,
+}
+
+impl Field {
+    pub fn new(name: impl Into<String>, value: impl Into<String>, secret: bool) -> Field {
+        Field { name: name.into(), value: value.into(), secret, sealed: None }
+    }
+
+    /// Whether this secret field holds a value (sealed in memory, or not yet sealed).
+    pub fn has_value(&self) -> bool {
+        self.sealed.as_ref().is_some_and(|p| !p.is_empty()) || !self.value.is_empty()
+    }
+}
+
+/// Marks secret fields by name and seals their values in memory. A non-empty `value` always wins (it's a new
+/// value); an empty one keeps what is already sealed.
+fn seal_item(item: &mut Item) {
+    for f in &mut item.fields {
+        f.secret = is_secret_name(&f.name);
+        if f.secret {
+            if !f.value.is_empty() || f.sealed.is_none() {
+                f.sealed = Some(Protected::new(f.value.as_bytes()));
+                f.value.zeroize();
+            }
+        } else if let Some(p) = f.sealed.take() {
+            f.value = p.open_string().to_string();
+        }
+    }
+}
+
+fn seal_all(data: &mut VaultData) {
+    data.items.iter_mut().for_each(seal_item);
 }
 
 /// A login, note or identity. `kind` is "login", "note" or "identity"; the fields say the rest.
@@ -177,15 +223,18 @@ pub fn file_version(bytes: &[u8]) -> Result<u8, Error> {
 
 // ---------------------------------------------------------------------------------------------- the vault
 
-/// An unlocked vault: the keys, the key file and the decrypted items, all wiped from memory when it is dropped
-/// (locked).
+/// An unlocked vault: the keys, the key file and the items, all wiped from memory when it is dropped (locked).
+/// The keys, the key file and every password are kept encrypted in memory (memory.rs) and decrypted only while
+/// used: the keys while saving, a password while it is revealed or copied.
 pub struct Vault {
     kdf: Kdf,
     salt_a: [u8; 32],
     salt_b: [u8; 32],
-    key_file: KeyFile,
-    kek: Roots,
-    vault_key: Zeroizing<[u8; 64]>,
+    key_file: Protected,
+    /// The two KEK roots ([`Roots::to_bytes`]).
+    kek: Protected,
+    /// The 64-byte vault key.
+    vault_key: Protected,
     data: VaultData,
     /// Opened from an older file (v1, or without a vault id): save it soon so the upgrade sticks.
     needs_save: bool,
@@ -204,10 +253,14 @@ struct Header {
     factor: String,
 }
 
-fn random_vault_key() -> Zeroizing<[u8; 64]> {
+fn random_vault_key() -> Protected {
     let mut k = Zeroizing::new([0u8; 64]);
     random_bytes(k.as_mut());
-    k
+    Protected::new(k.as_ref())
+}
+
+fn protect_roots(r: Roots) -> Protected {
+    Protected::new(r.to_bytes().as_ref())
 }
 
 impl Vault {
@@ -218,15 +271,16 @@ impl Vault {
     }
 
     /// Fresh salts and a fresh vault key around existing items.
-    fn with_data(password: &[u8], key_file: &[u8; KEY_FILE_LEN], kdf: Kdf, data: VaultData) -> Result<Vault, Error> {
+    fn with_data(password: &[u8], key_file: &[u8; KEY_FILE_LEN], kdf: Kdf, mut data: VaultData) -> Result<Vault, Error> {
         let (salt_a, salt_b) = (new_salt(), new_salt());
         let s = KdfSettings { argon2: &kdf.argon2, salt_a: &salt_a, scrypt: &kdf.scrypt, salt_b: &salt_b };
-        let kek = Roots::from_password(password, key_file, s)?;
+        let kek = protect_roots(Roots::from_password(password, key_file, s)?);
+        seal_all(&mut data);
         Ok(Vault {
             kdf,
             salt_a,
             salt_b,
-            key_file: Zeroizing::new(*key_file),
+            key_file: Protected::new(key_file),
             kek,
             vault_key: random_vault_key(),
             data,
@@ -257,13 +311,24 @@ impl Vault {
         let vault_key: Zeroizing<[u8; 64]> = Zeroizing::new(vk.as_slice().try_into().map_err(|_| Error::Tampered)?);
         let padded = cascade::open(&Roots::from_vault_key(&vault_key), f.body_aad, f.body, f.format)?;
         let mut data = unpad(&padded)?;
+        drop(padded); // the plaintext body is wiped here; from now on passwords exist only sealed
+        seal_all(&mut data);
         let missing_id = data.vault_id.is_empty();
         if missing_id {
             data.vault_id = new_id();
         }
         // A version 2 file is saved again straight away, so it becomes version 3.
         let needs_save = missing_id || f.format != cascade::Format::V3;
-        Ok(Vault { kdf: f.kdf, salt_a: f.salt_a, salt_b: f.salt_b, key_file: Zeroizing::new(*key_file), kek, vault_key, data, needs_save })
+        Ok(Vault {
+            kdf: f.kdf,
+            salt_a: f.salt_a,
+            salt_b: f.salt_b,
+            key_file: Protected::new(key_file),
+            kek: protect_roots(kek),
+            vault_key: Protected::new(vault_key.as_ref()),
+            data,
+            needs_save,
+        })
     }
 
     /// The encrypted file, ready to write to disk. Fresh nonces every time.
@@ -284,12 +349,25 @@ impl Vault {
         out.push(VERSION);
         out.extend_from_slice(&(header.len() as u32).to_le_bytes());
         out.extend_from_slice(&header);
-        let wrapped = cascade::seal(&self.kek, &out, self.vault_key.as_ref());
+        // The keys and the passwords are decrypted only for this, and wiped as they go out of scope.
+        let vault_key = self.vault_key.open_array::<64>();
+        let wrapped = cascade::seal(&Roots::from_bytes(&self.kek.open_array()), &out, vault_key.as_ref());
         out.extend_from_slice(&(wrapped.len() as u32).to_le_bytes());
         out.extend_from_slice(&wrapped);
-        let body = cascade::seal(&Roots::from_vault_key(&self.vault_key), &out, &pad(&self.data));
+        let body = cascade::seal(&Roots::from_vault_key(&vault_key), &out, &pad(&self.plain_data()));
         out.extend_from_slice(&body);
         out
+    }
+
+    /// The items with every password decrypted, for writing the file. Wiped when dropped.
+    fn plain_data(&self) -> VaultData {
+        let mut d = self.data.clone();
+        for f in d.items.iter_mut().flat_map(|i| i.fields.iter_mut()) {
+            if let Some(p) = f.sealed.take() {
+                f.value = p.open_string().to_string();
+            }
+        }
+        d
     }
 
     /// Tests only: the file as v0.2.0 wrote it (version 2), to test reading and upgrading it.
@@ -298,10 +376,11 @@ impl Vault {
         let mut out = self.to_bytes();
         out.truncate(read_u32(&out, 9).unwrap() + 13);
         out[8] = VERSION_2;
-        let wrapped = cascade::seal_v2(&self.kek, &out, self.vault_key.as_ref());
+        let vault_key = self.vault_key.open_array::<64>();
+        let wrapped = cascade::seal_v2(&Roots::from_bytes(&self.kek.open_array()), &out, vault_key.as_ref());
         out.extend_from_slice(&(wrapped.len() as u32).to_le_bytes());
         out.extend_from_slice(&wrapped);
-        let body = cascade::seal_v2(&Roots::from_vault_key(&self.vault_key), &out, &pad(&self.data));
+        let body = cascade::seal_v2(&Roots::from_vault_key(&vault_key), &out, &pad(&self.plain_data()));
         out.extend_from_slice(&body);
         out
     }
@@ -317,9 +396,9 @@ impl Vault {
         self.kdf
     }
 
-    /// The key file this vault is bound to, for saving a second copy of it.
-    pub fn key_file(&self) -> &[u8; KEY_FILE_LEN] {
-        &self.key_file
+    /// The key file this vault is bound to, for saving a second copy of it. Wiped when dropped.
+    pub fn key_file(&self) -> KeyFile {
+        self.key_file.open_array()
     }
 
     /// Whether this vault came from an older file (v1 or v2, or without an id) and should be saved now.
@@ -354,7 +433,7 @@ impl Vault {
     pub fn change_password(&mut self, new_password: &[u8], kdf: Kdf) -> Result<(), Error> {
         let (salt_a, salt_b) = (new_salt(), new_salt());
         let s = KdfSettings { argon2: &kdf.argon2, salt_a: &salt_a, scrypt: &kdf.scrypt, salt_b: &salt_b };
-        self.kek = Roots::from_password(new_password, &self.key_file, s)?;
+        self.kek = protect_roots(Roots::from_password(new_password, &self.key_file(), s)?);
         self.salt_a = salt_a;
         self.salt_b = salt_b;
         self.kdf = kdf;
@@ -364,7 +443,18 @@ impl Vault {
 
     // ------------------------------------------------------------------ items
 
-    /// Items that aren't deleted, favourites first, then by title.
+    /// One field's value, decrypted for this moment only (a password is sealed in memory otherwise). `None` if
+    /// there is no such item or field.
+    pub fn secret(&self, id: &str, field: usize) -> Option<Zeroizing<String>> {
+        let f = self.get(id)?.fields.get(field)?;
+        Some(match &f.sealed {
+            Some(p) => p.open_string(),
+            None => Zeroizing::new(f.value.clone()),
+        })
+    }
+
+    /// Items that aren't deleted, favourites first, then by title. Passwords in them are empty (sealed); use
+    /// [`Vault::secret`] for one.
     pub fn items(&self) -> Vec<&Item> {
         let mut v: Vec<&Item> = self.data.items.iter().filter(|i| !i.deleted).collect();
         v.sort_by(|a, b| b.favorite.cmp(&a.favorite).then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase())));
@@ -376,10 +466,27 @@ impl Vault {
     }
 
     /// Adds a new item (empty id) or replaces the one with the same id. Returns its id.
+    ///
+    /// A password field sent with an empty value keeps the password the item already has (the n-th field of that
+    /// name keeps the n-th one's), so a form never needs to see a password to save the rest of the item. A new
+    /// value replaces it; to remove a password, remove the field.
     pub fn upsert(&mut self, mut item: Item) -> Result<String, Error> {
         let now = now_ms();
         item.modified = now;
         item.deleted = false;
+        if let Some(old) = self.get(&item.id) {
+            let mut names: Vec<String> = Vec::new();
+            for f in item.fields.iter_mut() {
+                let k = names.iter().filter(|n| **n == f.name).count(); // this is the k-th field of its name
+                names.push(f.name.clone());
+                if is_secret_name(&f.name) && f.value.is_empty() && f.sealed.is_none() {
+                    if let Some(prev) = old.fields.iter().filter(|g| g.name == f.name).nth(k) {
+                        f.sealed = prev.sealed.clone();
+                    }
+                }
+            }
+        }
+        seal_item(&mut item);
         if item.id.is_empty() {
             item.id = new_id();
             item.created = now;
@@ -411,19 +518,20 @@ impl Vault {
     /// 7.3) and fresh keys, for another device.
     pub fn export(&self, password: &[u8]) -> Result<Vec<u8>, Error> {
         let data = VaultData { items: self.data.items.clone(), vault_id: new_id(), generation: 0 };
-        Ok(Vault::with_data(password, &self.key_file, self.kdf, data)?.to_bytes())
+        Ok(Vault::with_data(password, &self.key_file(), self.kdf, data)?.to_bytes())
     }
 
     /// Merges an export (or another vault file) into this vault. A Paranoid export needs this vault's key file;
     /// an old v0.1 export opens with its password alone. For an item on both sides, the more recently changed copy
     /// wins, so importing back and forth never loses an edit. Deletions carry over.
     pub fn import(&mut self, bytes: &[u8], password: &[u8]) -> Result<MergeReport, Error> {
-        let data = if file_version(bytes)? == legacy::VERSION {
+        let mut data = if file_version(bytes)? == legacy::VERSION {
             legacy::open_v1(bytes, password)?
         } else {
-            let other = Vault::open(bytes, password, &self.key_file, self.kdf)?;
+            let other = Vault::open(bytes, password, &self.key_file(), self.kdf)?;
             other.data.clone()
         };
+        seal_all(&mut data);
         Ok(self.merge(&data))
     }
 

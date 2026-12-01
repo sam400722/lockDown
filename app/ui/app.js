@@ -349,7 +349,10 @@ async function editItem(id, kindName) {
   // named before saving.
   const row = (f, custom = false) => {
     const multi = MULTILINE.has(f.name);
-    const val = multi ? h("textarea", { placeholder: f.name }) : h("input", { type: isSecretName(f.name) ? "password" : "text", placeholder: f.name, spellcheck: "false", autocomplete: "off" });
+    // A saved item's passwords never come to the page: the box starts empty, and left empty it keeps the password.
+    const keep = isSecretName(f.name) && !!it.id && !custom;
+    const val = multi ? h("textarea", { placeholder: f.name }) : h("input", { type: isSecretName(f.name) ? "password" : "text",
+      placeholder: keep ? "Unchanged (type to replace)" : f.name, "aria-label": f.name, spellcheck: "false", autocomplete: "off" });
     val.value = f.value;
     const name = custom ? h("input", { type: "text", class: "nm", value: f.name, placeholder: "Field name", title: "Field name" })
       : h("div", { class: "nm label", text: f.name });

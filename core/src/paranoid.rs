@@ -140,6 +140,23 @@ impl Roots {
         Roots::extract(b"lockDown paranoid v2 vault key salt", lo, hi)
     }
 
+    /// Both roots as 128 bytes, so an unlocked vault can keep them protected in memory (memory.rs).
+    pub(crate) fn to_bytes(&self) -> Zeroizing<[u8; 128]> {
+        let mut out = Zeroizing::new([0u8; 128]);
+        out[..64].copy_from_slice(self.a.as_ref());
+        out[64..].copy_from_slice(self.b.as_ref());
+        out
+    }
+
+    /// The reverse of [`Roots::to_bytes`].
+    pub(crate) fn from_bytes(bytes: &[u8; 128]) -> Roots {
+        let mut a = Zeroizing::new([0u8; 64]);
+        let mut b = Zeroizing::new([0u8; 64]);
+        a.copy_from_slice(&bytes[..64]);
+        b.copy_from_slice(&bytes[64..]);
+        Roots { a, b }
+    }
+
     fn extract(salt: &[u8], a_ikm: &[u8], b_ikm: &[u8]) -> Roots {
         let (prk_a, _) = Hkdf::<Sha512>::extract(Some(salt), a_ikm);
         let (prk_b, _) = SimpleHkdf::<Sha3_512>::extract(Some(salt), b_ikm);

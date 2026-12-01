@@ -52,8 +52,11 @@ The goal is to shrink **what** is in memory, **for how long**, and **where**, no
 **To explore**
 - [ ] Move all secret entry and display out of the webview's JavaScript (the biggest gap today). Options: native
       password fields, or a Rust-rendered secret view, so JS only ever sees placeholders.
-- [ ] Keep the vault **encrypted in RAM** and decrypt one field only when it's used, then wipe it. Prior art:
-      Windows `CryptProtectMemory`, KeePass's in-memory protection, memguard-style enclaves.
+- [x] Keep the vault **encrypted in RAM** and decrypt one field only when it's used, then wipe it. **Done (v0.3)**
+      for passwords and keys (`core/src/memory.rs`): on Windows `CryptProtectMemory` (same-process; the key is held
+      by the OS, so dumps, pagefile and hibernation see ciphertext); elsewhere a per-process XChaCha20 key, which is
+      weaker. Not covered: non-secret fields (titles, usernames, notes), and serde's scratch buffers while opening
+      or saving.
 - [ ] Lock key pages in RAM so they never reach swap or hibernation (`VirtualLock` / `mlock`), with guard pages
       around them (`memsec`, `secrecy` crates).
 - [ ] Hardware-held keys: TPM on Windows; Android Keystore / StrongBox, so the key-wrapping key never sits in app memory.

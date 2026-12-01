@@ -23,3 +23,7 @@ subtle = "2.6.1"
 thiserror = "2.0.21"
 threefish = "0.6.0"
 zeroize = { version = "1.9.2", features = ["derive"] }
+
+# Keeping secrets encrypted in memory while unlocked (memory.rs): CryptProtectMemory. Already in the build via Tauri.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Security_Cryptography"] }
