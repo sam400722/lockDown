@@ -1,9 +1,9 @@
-# Paranoid: specification (draft 7)
+# Paranoid: specification (draft 8)
 
-**Status: built on desktop (v0.2.0).** Key derivation (sections 3 and 4, `core/src/paranoid.rs`), the seal
-(section 6, `core/src/cascade.rs`), format version 2 and the v0.1 upgrade (sections 5 and 7, `core/src/lib.rs`,
-`core/src/legacy.rs`), and the desktop's key-file handling (7.2, `app/src-tauri/src/lib.rs`). Not yet: Android, the
-full security write-up (8.2), LD-1. This is step 1 of the plan in
+**Status: built on desktop (format version 3 since v0.3.0).** Key derivation (sections 3 and 4,
+`core/src/paranoid.rs`), the seal (section 6, `core/src/cascade.rs`), the file format and the upgrades from v0.1 and
+v0.2 (sections 5 and 7, `core/src/lib.rs`, `core/src/legacy.rs`), and the desktop's key-file handling (7.2,
+`app/src-tauri/src/lib.rs`). Not yet: Android, LD-1, an outside review. This is step 1 of the plan in
 [RESEARCH.md](RESEARCH.md#1-the-paranoid-protocol): fix the exact construction, and the argument for it, before
 writing code. It will change as it gets reviewed; every change is recorded at the bottom.
 
@@ -127,10 +127,10 @@ The vault key `VK` is random. Its two halves become the two roots for the body k
 `R'_b = HKDF-SHA3-512-Extract(same salt, VK[32..64])`, so here the combiner's keys are truly independent. As in v1, changing the password (or the key file) makes
 a **new `VK`** and re-encrypts everything (the rule added in commit `962da0b`).
 
-## 5. The file (format version 2)
+## 5. The file (format version 3)
 
 ```
-"LOCKDOWN" | version u8 = 2 | header length u32 LE | header JSON
+"LOCKDOWN" | version u8 = 3 | header length u32 LE | header JSON
            | wrapped length u32 LE | sealed VK (section 6, with the KEK keys)
            | sealed body (section 6, with the body keys)
 ```
@@ -150,8 +150,11 @@ The reader accepts only the exact layer list above (plus LD-1 if `ld1` is true),
 KDF parameter as v1 does, so an attacker can't rewrite the header to ask for fewer layers or cheap settings. The
 seals would fail anyway, but the check refuses the file before any expensive work.
 
-**Version 1 is read-only.** The v1 reader stays only to upgrade existing vaults and to import old exports (7.4);
-the v1 writer is deleted. A vault becomes version 2 by being re-encrypted, never by editing it in place.
+**Older versions are read-only.** Version 2 (v0.2.0) is identical except that layers 1 and 2 of each seal
+authenticated only the bytes before the seal, not the seal's own head (6.3); a version 2 vault opens and is saved
+again as version 3 straight away, and version 2 exports still import. The v1 reader stays only to upgrade existing
+vaults and to import old exports (7.4). Neither older format has a writer. A vault changes version by being
+re-encrypted, never by editing it in place.
 
 ## 6. The seal
 
@@ -204,7 +207,9 @@ XChaCha20 sits second because it's an ARX design: the most different from AES of
 4. Peel layers 4, 3, 2, 1. A tag failure at layer 2 or 1 also reports "changed or damaged".
 
 Every layer's associated data (and every MAC input) begins with the full header, plus for the body, everything in
-the file before the body, as v1 does. A file can't be spliced from parts of two files.
+the file before the body, as v1 does. A file can't be spliced from parts of two files. **Layers 1 and 2 also
+authenticate the seal's own head**: their associated data is `aad || commit || n1 || n2 || iv3 || tweak4`. That is
+what makes integrity hold if either of them holds on its own (8.2); format 2 lacked it.
 
 **Timing:** what runs before the `commit` and `mac` checks doesn't depend on any secret except through the KDFs,
 which take the same time for right and wrong passwords. Both comparisons use `subtle` (constant time). The two
@@ -255,12 +260,51 @@ as much as the ciphers.
 
 ### 8.2 Integrity
 
-The outer `mac` is encrypt-then-MAC with HMAC-SHA3-512, so ciphertext integrity holds if HMAC-SHA3-512 is a PRF.
-By Bellare–Namprempre (2000), IND-CPA plus ciphertext integrity gives IND-CCA.
+**Claim.** The seal has ciphertext integrity (INT-CTXT) if **any one** of these holds: HMAC-SHA3-512 is a PRF
+(the outer `mac`), layer 1 (AES-256-GCM-SIV) is INT-CTXT, or layer 2 (XChaCha20-Poly1305) is INT-CTXT. With 8.1
+(IND-CPA if any one layer holds), Bellare–Namprempre (2000) then gives IND-CCA. In words: forging, or a
+chosen-ciphertext attack, needs a break of the MAC **and** of both AEADs; reading anything needs a break of all
+four ciphers.
 
-**Open item:** the fallback "if the MAC is broken, layers 1 and 2 still catch forgeries" is intuitive but not
-automatic. Dodis and Katz (2005) showed chosen-ciphertext security does not simply compose in multiple
-encryption. The full write-up must prove this case or state precisely what it rests on.
+**Why it needs care.** Dodis and Katz (2005) showed chosen-ciphertext security doesn't simply compose in
+multiple encryption: if the outer layers can be changed without changing what's inside, an attacker can make a new
+ciphertext that decrypts to the same plaintext, and that is enough to break IND-CCA. Format 2 had exactly this
+gap when only an inner AEAD held: with layers 3 and 4 and the MAC broken, an attacker could re-encrypt the outer
+layers under new nonces. A test (`format_3_binds_the_head_...`) builds this forgery and shows format 2 accepts it.
+
+**The fix (format 3)**, and the property it gives: layers 1 and 2 authenticate the whole seal head (6.3). Then,
+with all keys fixed, opening is **deterministic and one-to-one on what it accepts** at every step:
+
+- the `commit` and `mac` checks compare against a value computed from the input, so for a given body exactly one
+  tag is accepted;
+- layers 4 and 3 (CTR) are permutations of the body once their nonce is fixed, and the nonce is part of the head;
+- for each AEAD (both deterministic given key and nonce), two different accepted ciphertexts decrypt to two
+  different plaintexts: for XChaCha20-Poly1305 the plaintext is the ciphertext XOR a keystream fixed by the nonce;
+  for AES-GCM-SIV the tag is a function of the plaintext, and the ciphertext is the plaintext XOR a keystream fixed
+  by the tag. These are structural facts about the algorithms, true whether or not they are secure.
+
+**Reduction (layer *i* in {1, 2} holds).** Given a forger F against the seal, build B against layer *i*. B picks
+every other key itself (they are independent, 4.2). It answers F's seal queries by computing all other layers
+itself and asking its own oracle for layer *i* with associated data `aad || head`; it picks all nonces at random
+first, layer *i*'s included, so it knows the head before asking (nonce-based AEAD games allow this as long as
+nonces don't repeat). It answers F's open queries by peeling the outer layers itself and using its verification
+oracle for layer *i*; for a layer-*i* ciphertext that came from its own seal oracle it already knows the answer.
+When F outputs a new accepted seal S, B peels it to (head, c_i). If (nonce_i, `aad || head`, c_i) was never output
+by B's oracle, it is a forgery and B wins. Otherwise it equals the output for some earlier query *j* with the same
+`aad` and the same head, so every nonce matches query *j*; by the one-to-one property every later layer and the MAC
+must then equal query *j*'s, so S is query *j*'s seal, contradicting "new". Hence Adv(F) ≤ Adv(B), plus the chance
+that random nonces collide (at most q²/2⁹⁶, from layer 1's 96-bit nonce).
+
+**Reduction (the MAC holds).** Standard encrypt-then-MAC: the `mac` covers `aad` and the entire seal before it,
+so a new accepted seal is a new accepted (message, tag) pair for HMAC-SHA3-512 under an independent key.
+
+**What it rests on.** Key independence (4.2, which holds if SHA-2 or SHA-3 holds), random nonces that don't
+repeat, and the one-to-one property above, which the tests exercise directly (every flipped byte with the MAC
+switched off, also with one AEAD off; the re-nonced forgery). It doesn't rest on layers 3 and 4 at all. The
+`commit` check (WrongKey) runs before the MAC; it is a deterministic function of `aad` and the keys, so it reveals
+only whether the password and key file are right, which anyone holding the file can test anyway.
+
+This is a proof sketch by the author of the code, not a reviewed proof; an outside review is still to come.
 
 ### 8.3 Key derivation
 
@@ -340,10 +384,16 @@ v1 code stays untouched, and v1 files open exactly as before.
 
 1. scrypt parameters: desktop N = 2^19 measured (2026-11-30, 2.25 s total with Argon2id); the phone value
    (N = 2^17) still needs a real phone.
-2. The full 8.2 argument, or a design change that makes it straightforward (for example authenticating each layer
-   separately, at 16 to 64 more bytes per layer).
-3. Threefish-1024 in CTR mode with the nonce as the tweak: confirm against the crate's API and the Threefish
-   specification's guidance on tweak use.
+2. ~~The full 8.2 argument~~ **Done (draft 8):** a design change (layers 1 and 2 authenticate the seal head;
+   format 3; no extra bytes) makes it straightforward. See 8.2.
+3. ~~Threefish-1024 in CTR mode with the nonce as the tweak~~ **Confirmed (draft 8).** The `threefish` crate
+   implements the specification's tweak schedule (t2 = t0 XOR t1) and passes Skein's golden KAT with a non-zero
+   tweak. Keystream block *i* is Threefish(key, tweak = the seal's random 16 bytes) of (*i* as a little-endian
+   u64, then zeros); a test checks exactly that. The Threefish paper defines the tweak as public and claims
+   security for any tweak, attacker-chosen ones included; here it is random, so (tweak, counter) pairs don't repeat
+   under a key (chance of a repeated tweak among q seals: about q²/2¹²⁹). The published Threefish attacks are
+   related-key attacks on reduced rounds; Paranoid's keys come from the expander and are never related by an
+   attacker.
 4. Android: StrongBox availability varies by phone; the fallback is TEE-backed Keystore, and the app should say
    which one protects the stored key file.
 5. Confirm `aws-lc-rs`'s AES-256-GCM-SIV builds for Android (aarch64) with our NDK, and measure the APK size it adds.
@@ -351,6 +401,9 @@ v1 code stays untouched, and v1 files open exactly as before.
 ## Changes
 
 - **Draft 1** (2026-11-30): first complete draft.
+- **Draft 8** (2026-12-01): format version 3. Layers 1 and 2 authenticate the seal's head too, closing the
+  Dodis–Katz-style gap that format 2 had when only an inner AEAD holds; 8.2 now has the argument. Threefish's tweak
+  use confirmed (12.3). Version 2 files open and are re-saved as version 3.
 - **Draft 7** (2026-11-30): built on desktop (v0.2.0). `salt_f` dropped (it only served the hardware-born key
   of draft 1); key file format written down (5). The header parser also refuses unknown fields.
 - **Draft 6** (2026-11-30): the seal is implemented. All four layers pass official vectors (RFC 8452 through

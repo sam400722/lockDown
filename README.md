@@ -51,7 +51,7 @@ license); the icons are drawn for lockDown. The redesign followed the checks in
   can keep old blocks.
 - The Android APK hasn't been tested on a real phone yet, and doesn't have Paranoid yet.
 - The encryption is built from reviewed primitives, but this combination and its code have had no outside review.
-  Paranoid's integrity argument has one open item (PARANOID.md 8.2).
+  The security argument (PARANOID.md 8) is a sketch by the author, not a reviewed proof.
 
 ## Layout
 

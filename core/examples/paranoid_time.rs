@@ -10,7 +10,7 @@ fn main() {
         let n = 20;
         for _ in 0..n {
             let s = lockdown_core::cascade::seal(&r, b"header", &data);
-            lockdown_core::cascade::open(&r, b"header", &s).unwrap();
+            lockdown_core::cascade::open(&r, b"header", &s, lockdown_core::Format::V3).unwrap();
         }
         println!("seal + open {:>5} KiB: {:.2} ms", size >> 10, t.elapsed().as_secs_f64() * 1000.0 / n as f64);
     }

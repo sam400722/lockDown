@@ -108,7 +108,7 @@ try:
         # The file on disk shows nothing
         raw = open(os.path.join(DATA, "vault.lockdown"), "rb").read()
         check(all(s.encode() not in raw for s in [SECRET, "Example Bank", "sam@example.com", "fridge", "Sam Test"]), f"vault file ({len(raw)} bytes) reveals nothing")
-        check(raw[:9] == b"LOCKDOWN\x02" and b'"mode":"paranoid"' in raw[:400], "the vault is format 2, Paranoid")
+        check(raw[:9] == b"LOCKDOWN\x03" and b'"mode":"paranoid"' in raw[:400], "the vault is format 3, Paranoid")
         check(kf[18:] not in raw, "the key file's secret isn't in the vault")
 
         # A second copy of the key file, through the command the Tools menu uses
@@ -208,7 +208,7 @@ try:
         check(True, "the upgrade keeps the old items")
         page.wait_for_selector("#modalTitle:has-text('A second copy')"); page.click("#modalBody button:has-text('Not now')")
         v = open(os.path.join(DATA2, "vault.lockdown"), "rb").read(); bak = open(os.path.join(DATA2, "vault.lockdown.bak"), "rb").read()
-        check(v[8] == 2 and bak[8] == 2, "the vault and its backup are both Paranoid now: no copy opens without the key file")
+        check(v[8] == 3 and bak[8] == 3, "the vault and its backup are both Paranoid now: no copy opens without the key file")
         check(len([f for f in os.listdir(USB2) if f.endswith(".ldkey")]) == 1, "the upgrade saved a key file")
         page.click("#lockNow"); page.wait_for_selector("#lockBtn:has-text('Unlock')")
         page.fill("#pw1", OLD_PW); page.click("#lockBtn")

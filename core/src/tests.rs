@@ -65,9 +65,9 @@ fn v1_seal_still_round_trips_for_reading_old_files() {
 // ---------------------------------------------------------------------------------------------- the vault
 
 #[test]
-fn vault_round_trip_is_version_2() {
+fn vault_round_trip_is_version_3() {
     let (_, bytes) = sample();
-    assert_eq!(file_version(&bytes).unwrap(), 2);
+    assert_eq!(file_version(&bytes).unwrap(), 3);
     let v = open(&bytes, PW).unwrap();
     let items = v.items();
     assert_eq!(items.len(), 2);
@@ -144,13 +144,35 @@ fn header_cannot_be_rewritten_to_weaker_settings() {
 }
 
 #[test]
-fn a_version_2_file_cant_be_relabelled_version_1() {
-    let (_, bytes) = sample();
+fn a_file_cant_be_relabelled_another_version() {
+    let (v, bytes) = sample();
     let mut t = bytes.clone();
-    t[8] = 1;
-    assert!(open(&t, PW).is_err());
-    t[8] = 3;
+    for other in [1, 2] {
+        t[8] = other;
+        assert!(open(&t, PW).is_err(), "version 3 relabelled {other} opened");
+    }
+    // ...nor a version 2 file relabelled 3: the inner layers authenticate different things.
+    let mut old = v.to_bytes_v2();
+    old[8] = 3;
+    assert!(open(&old, PW).is_err());
+    t[8] = 4;
     assert_eq!(open(&t, PW).err(), Some(Error::Format("made by a newer version of lockDown")));
+}
+
+#[test]
+fn a_version_2_file_opens_and_is_saved_as_version_3() {
+    let (mut v, _) = sample();
+    v.next_bytes();
+    let old = v.to_bytes_v2();
+    assert_eq!(file_version(&old).unwrap(), 2);
+    assert_eq!(open(&old, b"nope").err(), Some(Error::WrongKey));
+    let mut back = open(&old, PW).unwrap();
+    assert!(back.needs_save(), "a version 2 file must be re-saved");
+    assert_eq!(back.items().len(), 2);
+    assert_eq!(back.seen(), v.seen(), "same vault id and save count");
+    let new = back.next_bytes();
+    assert_eq!(file_version(&new).unwrap(), 3);
+    assert!(!open(&new, PW).unwrap().needs_save());
 }
 
 #[test]
@@ -181,7 +203,7 @@ fn changing_the_password_replaces_the_vault_key() {
     let bytes = v.to_bytes();
     // Someone holding the old vault key can't open the body saved after the change.
     let f = parse(&bytes).unwrap();
-    assert!(cascade::open(&Roots::from_vault_key(&old_vault_key), f.body_aad, f.body).is_err());
+    assert!(cascade::open(&Roots::from_vault_key(&old_vault_key), f.body_aad, f.body, f.format).is_err());
     // ...but the new password still opens everything.
     assert_eq!(open(&bytes, b"new password").unwrap().items().len(), 2);
 }
@@ -249,8 +271,8 @@ fn a_v1_vault_is_upgraded_on_first_open() {
     let new = v.next_bytes();
     assert!(!v.needs_save());
 
-    // The saved file is Paranoid: version 2, needs the key file, keeps the items, id and save count.
-    assert_eq!(file_version(&new).unwrap(), 2);
+    // The saved file is Paranoid: version 3, needs the key file, keeps the items, id and save count.
+    assert_eq!(file_version(&new).unwrap(), 3);
     assert_eq!(Vault::open(&new, PW, &[0; 32], T).err(), Some(Error::WrongKey), "key file now required");
     let again = open(&new, PW).unwrap();
     assert_eq!(again.items().len(), 2);
@@ -276,7 +298,7 @@ fn export_and_import_between_two_devices() {
 
     // PC -> phone.
     let file = pc.export(b"transfer pw").unwrap();
-    assert_eq!(file_version(&file).unwrap(), 2);
+    assert_eq!(file_version(&file).unwrap(), 3);
     assert_eq!(phone.import(&file, b"wrong").err(), Some(Error::WrongKey));
     let r = phone.import(&file, b"transfer pw").unwrap();
     assert_eq!((r.added, r.updated), (2, 0));

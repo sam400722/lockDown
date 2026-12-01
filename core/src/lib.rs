@@ -1,10 +1,10 @@
 //! lockDown's core: the vault file format, the items it holds, and moving them between devices.
 //! The desktop app and the Android app both run exactly this code.
 //!
-//! # File format (`.lockdown`, version 2: Paranoid), identical on every device. See PARANOID.md.
+//! # File format (`.lockdown`, version 3: Paranoid), identical on every device. See PARANOID.md.
 //!
 //! ```text
-//! "LOCKDOWN" | version u8 = 2 | header length u32 LE | header JSON
+//! "LOCKDOWN" | version u8 = 3 | header length u32 LE | header JSON
 //!            | wrapped length u32 LE | sealed vault key | sealed body
 //! ```
 //!
@@ -18,8 +18,9 @@
 //! size bucket so its length doesn't give away how many items it holds. An export is a vault file under its own
 //! password and the same key file, so the same code reads both.
 //!
-//! Paranoid is the only format the app writes. Version 1 (lockDown v0.1) is read by `legacy.rs` only, to upgrade
-//! old vaults and import old exports.
+//! Paranoid is the only format the app writes. Version 2 (v0.2.0) differs only in what the seals' inner layers
+//! authenticate (cascade.rs, `Format`); it is read and re-saved as version 3. Version 1 (lockDown v0.1) is read by
+//! `legacy.rs` only, to upgrade old vaults and import old exports.
 
 pub mod cascade;
 pub mod crypto;
@@ -30,16 +31,20 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+pub use cascade::Format;
 pub use crypto::KdfParams;
 use crypto::random_bytes;
 pub use paranoid::{decode_key_file, encode_key_file, key_file_fingerprint, new_key_file, KeyFile, ScryptParams, KEY_FILE_LEN};
 use paranoid::{KdfSettings, Roots};
 
 pub(crate) const MAGIC: &[u8; 8] = b"LOCKDOWN";
-const VERSION: u8 = 2;
+/// The version this code writes.
+const VERSION: u8 = 3;
+/// v0.2.0's Paranoid files: read, then re-saved as [`VERSION`].
+const VERSION_2: u8 = 2;
 pub(crate) const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 
-/// The only layer list a version 2 file may name (PARANOID.md 5). Anything else is refused.
+/// The only layer list a version 2 or 3 file may name (PARANOID.md 5). Anything else is refused.
 const LAYERS: [&str; 4] = ["aes-256-gcm-siv", "xchacha20-poly1305", "serpent-256-ctr", "threefish-1024-ctr"];
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -155,13 +160,17 @@ impl Kdf {
     pub const TEST: Kdf = Kdf { argon2: KdfParams::TEST, scrypt: ScryptParams::TEST };
 }
 
-/// Which format a file is in: 2 (Paranoid) or 1 (lockDown v0.1, which needs upgrading).
+/// The format version this code writes (3). [`file_version`] can also return 2 (v0.2.0, Paranoid, re-saved on
+/// open) or 1 (lockDown v0.1, which needs upgrading with a key file).
+pub const CURRENT_VERSION: u8 = VERSION;
+
+/// Which format a file is in: 3 (current), 2 (v0.2.0, Paranoid) or 1 (lockDown v0.1, which needs upgrading).
 pub fn file_version(bytes: &[u8]) -> Result<u8, Error> {
     if bytes.len() < 9 || &bytes[..8] != MAGIC {
         return Err(Error::Format("missing LOCKDOWN marker"));
     }
     match bytes[8] {
-        legacy::VERSION | VERSION => Ok(bytes[8]),
+        legacy::VERSION | VERSION_2 | VERSION => Ok(bytes[8]),
         _ => Err(Error::Format("made by a newer version of lockDown")),
     }
 }
@@ -244,14 +253,16 @@ impl Vault {
             key_file,
             KdfSettings { argon2: &f.kdf.argon2, salt_a: &f.salt_a, scrypt: &f.kdf.scrypt, salt_b: &f.salt_b },
         )?;
-        let vk = cascade::open(&kek, f.wrap_aad, f.wrapped)?;
+        let vk = cascade::open(&kek, f.wrap_aad, f.wrapped, f.format)?;
         let vault_key: Zeroizing<[u8; 64]> = Zeroizing::new(vk.as_slice().try_into().map_err(|_| Error::Tampered)?);
-        let padded = cascade::open(&Roots::from_vault_key(&vault_key), f.body_aad, f.body)?;
+        let padded = cascade::open(&Roots::from_vault_key(&vault_key), f.body_aad, f.body, f.format)?;
         let mut data = unpad(&padded)?;
-        let needs_save = data.vault_id.is_empty();
-        if needs_save {
+        let missing_id = data.vault_id.is_empty();
+        if missing_id {
             data.vault_id = new_id();
         }
+        // A version 2 file is saved again straight away, so it becomes version 3.
+        let needs_save = missing_id || f.format != cascade::Format::V3;
         Ok(Vault { kdf: f.kdf, salt_a: f.salt_a, salt_b: f.salt_b, key_file: Zeroizing::new(*key_file), kek, vault_key, data, needs_save })
     }
 
@@ -281,6 +292,20 @@ impl Vault {
         out
     }
 
+    /// Tests only: the file as v0.2.0 wrote it (version 2), to test reading and upgrading it.
+    #[cfg(test)]
+    pub(crate) fn to_bytes_v2(&self) -> Vec<u8> {
+        let mut out = self.to_bytes();
+        out.truncate(read_u32(&out, 9).unwrap() + 13);
+        out[8] = VERSION_2;
+        let wrapped = cascade::seal_v2(&self.kek, &out, self.vault_key.as_ref());
+        out.extend_from_slice(&(wrapped.len() as u32).to_le_bytes());
+        out.extend_from_slice(&wrapped);
+        let body = cascade::seal_v2(&Roots::from_vault_key(&self.vault_key), &out, &pad(&self.data));
+        out.extend_from_slice(&body);
+        out
+    }
+
     /// The next version of the file: bumps the save counter, then encrypts. Use this to save over the vault.
     pub fn next_bytes(&mut self) -> Vec<u8> {
         self.data.generation += 1;
@@ -297,7 +322,7 @@ impl Vault {
         &self.key_file
     }
 
-    /// Whether this vault came from an older file (v1, or without an id) and should be saved now.
+    /// Whether this vault came from an older file (v1 or v2, or without an id) and should be saved now.
     pub fn needs_save(&self) -> bool {
         self.needs_save
     }
@@ -425,6 +450,7 @@ impl Vault {
 // ---------------------------------------------------------------------------------------------- parsing & padding
 
 struct Parsed<'a> {
+    format: cascade::Format,
     kdf: Kdf,
     salt_a: [u8; 32],
     salt_b: [u8; 32],
@@ -444,12 +470,14 @@ fn salt(s: &str) -> Result<[u8; 32], Error> {
     B64.decode(s).ok().and_then(|s| s.try_into().ok()).ok_or(Error::Format("bad salt"))
 }
 
-/// Reads a version 2 file's layout and header, refusing anything that isn't exactly Paranoid as specified:
+/// Reads a version 2 or 3 file's layout and header, refusing anything that isn't exactly Paranoid as specified:
 /// other layers, LD-1, another factor, or unreasonable settings (PARANOID.md 5). Cheap: runs before the KDFs.
 fn parse(b: &[u8]) -> Result<Parsed<'_>, Error> {
-    if file_version(b)? != VERSION {
-        return Err(Error::Format("not a version 2 lockDown file"));
-    }
+    let format = match file_version(b)? {
+        VERSION => cascade::Format::V3,
+        VERSION_2 => cascade::Format::V2,
+        _ => return Err(Error::Format("not a Paranoid lockDown file")),
+    };
     let hlen = read_u32(b, 9)?;
     let hend = 13usize.checked_add(hlen).filter(|&e| e <= b.len() && hlen <= 4096).ok_or(Error::Format("bad header"))?;
     let h: Header = serde_json::from_slice(&b[13..hend]).map_err(|_| Error::Format("bad header"))?;
@@ -461,6 +489,7 @@ fn parse(b: &[u8]) -> Result<Parsed<'_>, Error> {
     let wlen = read_u32(b, hend)?;
     let wend = (hend + 4).checked_add(wlen).filter(|&e| e <= b.len()).ok_or(Error::Format("file is cut short"))?;
     Ok(Parsed {
+        format,
         kdf: Kdf { argon2: h.argon2, scrypt: h.scrypt },
         salt_a: salt(&h.salt_a)?,
         salt_b: salt(&h.salt_b)?,

@@ -116,15 +116,15 @@ fn round_trip_overhead_and_fresh_nonces() {
     assert_eq!(a.len(), SECRET.len() + OVERHEAD);
     assert_eq!(OVERHEAD, 196);
     assert_ne!(a, b, "two seals of the same data must look different");
-    assert_eq!(&open(&r, AAD, &a).unwrap()[..], SECRET);
-    assert_eq!(&open(&r, AAD, &seal(&r, AAD, b"")).unwrap()[..], b"");
+    assert_eq!(&open(&r, AAD, &a, Format::V3).unwrap()[..], SECRET);
+    assert_eq!(&open(&r, AAD, &seal(&r, AAD, b""), Format::V3).unwrap()[..], b"");
 }
 
 #[test]
 fn wrong_key_is_reported_as_such_and_wrong_header_fails() {
     let s = seal(&roots(1), AAD, SECRET);
-    assert_eq!(open(&roots(2), AAD, &s).err(), Some(Error::WrongKey));
-    assert!(open(&roots(1), b"LOCKDOWN headeR", &s).is_err());
+    assert_eq!(open(&roots(2), AAD, &s, Format::V3).err(), Some(Error::WrongKey));
+    assert!(open(&roots(1), b"LOCKDOWN headeR", &s, Format::V3).is_err());
 }
 
 #[test]
@@ -134,7 +134,7 @@ fn every_flipped_byte_is_caught() {
     for i in 0..s.len() {
         let mut t = s.clone();
         t[i] ^= 0x01;
-        assert!(open(&r, AAD, &t).is_err(), "flipped byte {i} went unnoticed");
+        assert!(open(&r, AAD, &t, Format::V3).is_err(), "flipped byte {i} went unnoticed");
     }
 }
 
@@ -143,11 +143,11 @@ fn cut_short_or_extended_is_caught() {
     let r = roots(1);
     let s = seal(&r, AAD, SECRET);
     for n in [0, 1, OVERHEAD - 1, OVERHEAD, s.len() - 1] {
-        assert!(open(&r, AAD, &s[..n]).is_err(), "cut to {n} bytes went unnoticed");
+        assert!(open(&r, AAD, &s[..n], Format::V3).is_err(), "cut to {n} bytes went unnoticed");
     }
     let mut longer = s.clone();
     longer.push(0);
-    assert!(open(&r, AAD, &longer).is_err());
+    assert!(open(&r, AAD, &longer, Format::V3).is_err());
 }
 
 #[test]
@@ -168,12 +168,12 @@ fn each_layer_alone_hides_the_data() {
     let r = roots(1);
     for i in 1..=4u8 {
         let skip = 0b11110 & !(1 << i);
-        let s = seal_with(&r, AAD, SECRET, skip);
+        let s = seal_with(&r, AAD, SECRET, skip, Format::V3);
         assert!(hides(&s), "layer {i} on its own leaves the plaintext readable");
-        assert_eq!(&open_with(&r, AAD, &s, skip).unwrap()[..], SECRET);
+        assert_eq!(&open_with(&r, AAD, &s, skip, Format::V3).unwrap()[..], SECRET);
     }
     // And the test can tell: with every layer off, the plaintext does show.
-    assert!(!hides(&seal_with(&r, AAD, SECRET, 0b11110)));
+    assert!(!hides(&seal_with(&r, AAD, SECRET, 0b11110, Format::V3)));
 }
 
 #[test]
@@ -181,12 +181,12 @@ fn any_one_layer_off_the_rest_still_hide_and_catch_tampering() {
     let r = roots(1);
     for i in 1..=4u8 {
         let skip = 1 << i;
-        let s = seal_with(&r, AAD, SECRET, skip);
+        let s = seal_with(&r, AAD, SECRET, skip, Format::V3);
         assert!(hides(&s), "with layer {i} off the plaintext shows");
         for b in 0..s.len() {
             let mut t = s.clone();
             t[b] ^= 0x01;
-            assert!(open_with(&r, AAD, &t, skip).is_err(), "layer {i} off: flipped byte {b} went unnoticed");
+            assert!(open_with(&r, AAD, &t, skip, Format::V3).is_err(), "layer {i} off: flipped byte {b} went unnoticed");
         }
     }
 }
@@ -197,7 +197,7 @@ fn without_the_outer_mac_layers_1_and_2_still_catch_every_flip() {
     // MAC check (bit 5); also with one of the two AEADs off as well.
     let r = roots(1);
     for skip in [1 << 5, 1 << 5 | 1 << 1, 1 << 5 | 1 << 2] {
-        let s = seal_with(&r, AAD, SECRET, skip & !(1 << 5));
+        let s = seal_with(&r, AAD, SECRET, skip & !(1 << 5), Format::V3);
         for b in 0..s.len() - MAC {
             // A switched-off layer never reads its own nonce, so flipping it changes nothing to catch (with
             // every layer on, each nonce is covered by its layer's tag and by the MAC)...
@@ -213,7 +213,7 @@ fn without_the_outer_mac_layers_1_and_2_still_catch_every_flip() {
             }
             let mut t = s.clone();
             t[b] ^= 0x01;
-            assert!(open_with(&r, AAD, &t, skip).is_err(), "skip {skip:#b}: flipped byte {b} went unnoticed");
+            assert!(open_with(&r, AAD, &t, skip, Format::V3).is_err(), "skip {skip:#b}: flipped byte {b} went unnoticed");
         }
     }
 }
@@ -250,4 +250,78 @@ fn layer4_uses_every_key_part_and_the_tweak() {
     assert_ne!(out, base, "the tweak is ignored");
     // Second block differs from the first: the counter really moves.
     assert_ne!(base[..128], base[128..]);
+}
+
+#[test]
+fn layer4_ctr_feeds_threefish_the_block_counter_under_the_random_tweak() {
+    // PARANOID.md 12.3: keystream block i is Threefish-1024(key, tweak = the seal's random 16 bytes) applied to the
+    // block (i as a little-endian u64, then zeros). Distinct (tweak, counter) pairs never repeat within a key, so
+    // this is ordinary CTR mode over a tweakable block cipher.
+    use ctr::cipher::BlockCipherEncrypt as _;
+    let k = Zeroizing::new([7u8; 128]);
+    let tweak = [0xA5u8; 16];
+    let mut ks = [0u8; 3 * 128];
+    layer4(&k, &tweak, &mut ks);
+    let cipher = Threefish1024::new_with_tweak(&k, &tweak);
+    for i in 0..3u64 {
+        let mut block = [0u8; 128];
+        block[..8].copy_from_slice(&i.to_le_bytes());
+        cipher.encrypt_block((&mut block).into());
+        assert_eq!(block[..], ks[i as usize * 128..(i as usize + 1) * 128], "keystream block {i}");
+    }
+}
+
+#[test]
+fn format_2_and_3_seals_only_open_as_themselves() {
+    let r = roots(1);
+    let v2 = seal_v2(&r, AAD, SECRET);
+    let v3 = seal(&r, AAD, SECRET);
+    assert_eq!(&open(&r, AAD, &v2, Format::V2).unwrap()[..], SECRET);
+    assert_eq!(&open(&r, AAD, &v3, Format::V3).unwrap()[..], SECRET);
+    // The MAC is the same construction in both, so it passes; the inner AEADs tell the formats apart.
+    assert_eq!(open(&r, AAD, &v2, Format::V3).err(), Some(Error::Tampered));
+    assert_eq!(open(&r, AAD, &v3, Format::V2).err(), Some(Error::Tampered));
+}
+
+/// An attacker who has broken the MAC and layers 3 and 4 (simulated: the test knows their keys) re-encrypts those
+/// layers under new nonces. The result is a different seal of the same inner ciphertext.
+fn renonce_outer_layers(r: &Roots, s: &[u8]) -> Vec<u8> {
+    let k = Keys::new(r);
+    let (body, _) = s.split_at(s.len() - MAC);
+    let iv3: [u8; IV3] = body[HEAD - T4 - IV3..HEAD - T4].try_into().unwrap();
+    let t4: [u8; T4] = body[HEAD - T4..HEAD].try_into().unwrap();
+    let mut inner = body[HEAD..].to_vec();
+    layer4(&k.l4, &t4, &mut inner);
+    layer3(&k.l3, &iv3, &mut inner);
+    let (new_iv3, new_t4) = ([0x33u8; IV3], [0x44u8; T4]);
+    layer3(&k.l3, &new_iv3, &mut inner);
+    layer4(&k.l4, &new_t4, &mut inner);
+    let mut out = body[..HEAD - T4 - IV3].to_vec();
+    out.extend_from_slice(&new_iv3);
+    out.extend_from_slice(&new_t4);
+    out.extend_from_slice(&inner);
+    let tag = mac(&k, AAD, &out);
+    out.extend_from_slice(&tag);
+    out
+}
+
+#[test]
+fn format_3_binds_the_head_so_layers_1_and_2_alone_catch_a_re_nonced_seal() {
+    // PARANOID.md 8.2. In format 2 this forgery opens (to the same plaintext, but it is a new, accepted
+    // ciphertext: exactly what chosen-ciphertext attacks on cascades exploit). In format 3 layers 1 and 2
+    // authenticate the head, so it is refused even with the MAC and layers 3 and 4 broken.
+    let r = roots(1);
+    let v2 = seal_v2(&r, AAD, SECRET);
+    let forged2 = renonce_outer_layers(&r, &v2);
+    assert_ne!(forged2, v2);
+    assert_eq!(&open(&r, AAD, &forged2, Format::V2).unwrap()[..], SECRET, "the format 2 gap");
+
+    let v3 = seal(&r, AAD, SECRET);
+    let forged3 = renonce_outer_layers(&r, &v3);
+    assert_eq!(open(&r, AAD, &forged3, Format::V3).err(), Some(Error::Tampered));
+    // Still refused with layer 1 off (layer 2 alone) or layer 2 off (layer 1 alone).
+    for skip in [1u8 << 1, 1 << 2] {
+        let s = seal_with(&r, AAD, SECRET, skip, Format::V3);
+        assert!(open_with(&r, AAD, &renonce_outer_layers(&r, &s), skip, Format::V3).is_err(), "skip {skip:#b}");
+    }
 }

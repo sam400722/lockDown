@@ -12,6 +12,12 @@
 //!
 //! Opening checks the commitment (wrong password or key file), then the MAC (changed or damaged) before
 //! decrypting anything, then peels the layers; the tags of layers 1 and 2 are checked too.
+//!
+//! **Format 3 (current):** layers 1 and 2 authenticate the caller's `aad` *and the seal's own head* (commitment
+//! and all four nonces). Then every layer's decryption is deterministic and one-to-one on what it accepts, so a
+//! forged seal is a forgery against each AEAD layer and against the MAC: integrity holds if any one of the three
+//! holds (PARANOID.md 8.2). **Format 2** (v0.2.0) authenticated only `aad` in layers 1 and 2; it is read, never
+//! written, so files from v0.2.0 open and are re-saved as format 3.
 
 use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM_SIV};
 use chacha20poly1305::aead::{Aead as _, KeyInit as _, Payload};
@@ -111,23 +117,49 @@ fn mac(keys: &Keys, aad: &[u8], body: &[u8]) -> [u8; MAC] {
     m.finalize().into_bytes().into()
 }
 
+/// Which seal layout to read. Only [`Format::V3`] is ever written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    /// v0.2.0: layers 1 and 2 authenticate `aad` only. Read-only.
+    V2,
+    /// Layers 1 and 2 authenticate `aad` followed by the seal's head (commitment and nonces).
+    V3,
+}
+
+/// What layers 1 and 2 authenticate.
+fn inner_aad(format: Format, aad: &[u8], head: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut v = Zeroizing::new(aad.to_vec());
+    if format == Format::V3 {
+        v.extend_from_slice(head);
+    }
+    v
+}
+
 /// Encrypts and authenticates `plaintext` (and authenticates `aad`, which stays readable). Fresh random nonces
-/// every call.
+/// every call. Always format 3.
 pub fn seal(roots: &Roots, aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
-    seal_with(roots, aad, plaintext, 0)
+    seal_with(roots, aad, plaintext, 0, Format::V3)
 }
 
 /// Opens a seal: `WrongKey` if the commitment doesn't match (wrong password or key file), `Tampered` for any
 /// other failure.
-pub fn open(roots: &Roots, aad: &[u8], sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
-    open_with(roots, aad, sealed, 0)
+pub fn open(roots: &Roots, aad: &[u8], sealed: &[u8], format: Format) -> Result<Zeroizing<Vec<u8>>, Error> {
+    open_with(roots, aad, sealed, 0, format)
 }
 
-fn seal_with(roots: &Roots, aad: &[u8], plaintext: &[u8], skip: u8) -> Vec<u8> {
+/// Tests only: a format 2 seal, as v0.2.0 wrote it, to test reading and upgrading old files.
+#[cfg(test)]
+pub(crate) fn seal_v2(roots: &Roots, aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
+    seal_with(roots, aad, plaintext, 0, Format::V2)
+}
+
+fn seal_with(roots: &Roots, aad: &[u8], plaintext: &[u8], skip: u8, format: Format) -> Vec<u8> {
     let k = Keys::new(roots);
     let mut head = [0u8; HEAD];
     random_bytes(&mut head[COMMIT..]);
     head[..COMMIT].copy_from_slice(&commitment(&k, aad));
+    let ad = inner_aad(format, aad, &head);
+    let ad: &[u8] = &ad;
     let n1: [u8; N1] = head[COMMIT..COMMIT + N1].try_into().unwrap();
     let n2: [u8; N2] = head[COMMIT + N1..COMMIT + N1 + N2].try_into().unwrap();
     let iv3: [u8; IV3] = head[HEAD - T4 - IV3..HEAD - T4].try_into().unwrap();
@@ -139,7 +171,7 @@ fn seal_with(roots: &Roots, aad: &[u8], plaintext: &[u8], skip: u8) -> Vec<u8> {
         data.extend_from_slice(&[0; TAG]);
     } else {
         let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM_SIV, k.l1.as_ref()).expect("32-byte key"));
-        key.seal_in_place_append_tag(Nonce::assume_unique_for_key(n1), Aad::from(aad), &mut *data).expect("seal");
+        key.seal_in_place_append_tag(Nonce::assume_unique_for_key(n1), Aad::from(ad), &mut *data).expect("seal");
     }
     // Layer 2, XChaCha20-Poly1305
     let mut data = if off(skip, 2) {
@@ -148,7 +180,7 @@ fn seal_with(roots: &Roots, aad: &[u8], plaintext: &[u8], skip: u8) -> Vec<u8> {
         d
     } else {
         let c = XChaCha20Poly1305::new_from_slice(k.l2.as_ref()).expect("32-byte key");
-        Zeroizing::new(c.encrypt(&XNonce::try_from(&n2[..]).expect("24 bytes"), Payload { msg: &data, aad }).expect("seal"))
+        Zeroizing::new(c.encrypt(&XNonce::try_from(&n2[..]).expect("24 bytes"), Payload { msg: &data, aad: ad }).expect("seal"))
     };
     // Layers 3 and 4, Serpent-256 and Threefish-1024 in CTR mode (covered by the MAC)
     if !off(skip, 3) {
@@ -166,7 +198,7 @@ fn seal_with(roots: &Roots, aad: &[u8], plaintext: &[u8], skip: u8) -> Vec<u8> {
     out
 }
 
-fn open_with(roots: &Roots, aad: &[u8], sealed: &[u8], skip: u8) -> Result<Zeroizing<Vec<u8>>, Error> {
+fn open_with(roots: &Roots, aad: &[u8], sealed: &[u8], skip: u8, format: Format) -> Result<Zeroizing<Vec<u8>>, Error> {
     if sealed.len() < OVERHEAD {
         return Err(Error::Tampered);
     }
@@ -182,6 +214,8 @@ fn open_with(roots: &Roots, aad: &[u8], sealed: &[u8], skip: u8) -> Result<Zeroi
     let n2: [u8; N2] = body[COMMIT + N1..COMMIT + N1 + N2].try_into().unwrap();
     let iv3: [u8; IV3] = body[HEAD - T4 - IV3..HEAD - T4].try_into().unwrap();
     let t4: [u8; T4] = body[HEAD - T4..HEAD].try_into().unwrap();
+    let ad = inner_aad(format, aad, &body[..HEAD]);
+    let ad: &[u8] = &ad;
 
     let mut data = Zeroizing::new(body[HEAD..].to_vec());
     if !off(skip, 4) {
@@ -194,7 +228,7 @@ fn open_with(roots: &Roots, aad: &[u8], sealed: &[u8], skip: u8) -> Result<Zeroi
         Zeroizing::new(data[..data.len() - TAG].to_vec())
     } else {
         let c = XChaCha20Poly1305::new_from_slice(k.l2.as_ref()).expect("32-byte key");
-        Zeroizing::new(c.decrypt(&XNonce::try_from(&n2[..]).expect("24 bytes"), Payload { msg: &data, aad }).map_err(|_| Error::Tampered)?)
+        Zeroizing::new(c.decrypt(&XNonce::try_from(&n2[..]).expect("24 bytes"), Payload { msg: &data, aad: ad }).map_err(|_| Error::Tampered)?)
     };
     if off(skip, 1) {
         let n = data.len().checked_sub(TAG).ok_or(Error::Tampered)?;
@@ -202,7 +236,7 @@ fn open_with(roots: &Roots, aad: &[u8], sealed: &[u8], skip: u8) -> Result<Zeroi
         return Ok(data);
     }
     let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM_SIV, k.l1.as_ref()).expect("32-byte key"));
-    let n = key.open_in_place(Nonce::assume_unique_for_key(n1), Aad::from(aad), &mut data).map_err(|_| Error::Tampered)?.len();
+    let n = key.open_in_place(Nonce::assume_unique_for_key(n1), Aad::from(ad), &mut data).map_err(|_| Error::Tampered)?.len();
     data.truncate(n);
     Ok(data)
 }

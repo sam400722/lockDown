@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use base64::Engine as _;
 use lockdown_core::{
     decode_key_file, encode_key_file, file_version, generate_password, key_file_fingerprint, new_key_file, Field, Item,
-    Kdf, KeyFile, MergeReport, Seen, Vault, KEY_FILE_LEN,
+    Kdf, KeyFile, MergeReport, Seen, Vault, CURRENT_VERSION, KEY_FILE_LEN,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
@@ -203,7 +203,7 @@ fn write_key_file(dir: &Path, path: &Path, kf: &[u8; KEY_FILE_LEN]) -> Res<()> {
 #[serde(rename_all = "camelCase")]
 struct Status {
     exists: bool,
-    /// 2 for a Paranoid vault, 1 for a lockDown v0.1 vault that must be upgraded, 0 for none.
+    /// 3 (or 2, from v0.2.0) for a Paranoid vault, 1 for a lockDown v0.1 vault that must be upgraded, 0 for none.
     version: u8,
     unlocked: bool,
     mobile: bool,
@@ -222,7 +222,7 @@ fn status(s: State<AppState>) -> Status {
         version,
         unlocked: s.vault.lock().map(|g| g.is_some()).unwrap_or(false),
         mobile: cfg!(any(target_os = "android", target_os = "ios")),
-        key_file: if version == 2 { find_key_file(&s.dir).map(|p| p.to_string_lossy().into_owned()) } else { None },
+        key_file: if version >= 2 { find_key_file(&s.dir).map(|p| p.to_string_lossy().into_owned()) } else { None },
         test_key_dir,
     }
 }
@@ -252,7 +252,8 @@ async fn unlock(app: AppHandle, password: String, key_file_path: String) -> Res<
     let password = Zeroizing::new(password);
     blocking(app, move |s| {
         let bytes = std::fs::read(&s.path).map_err(err)?;
-        if file_version(&bytes).map_err(err)? != 2 {
+        // Version 2 (v0.2.0) opens here too; it is re-saved as version 3 straight away (needs_save).
+        if file_version(&bytes).map_err(err)? < 2 {
             return Err("this vault needs upgrading first".into());
         }
         let kf_path = PathBuf::from(key_file_path);
@@ -290,7 +291,7 @@ async fn upgrade_vault(app: AppHandle, password: String, key_file_path: String) 
         write_key_file(&s.dir, &kf_path, &kf)?;
         save_replacing_backup(&s.path, &mut v)?;
         let check = Vault::open(&std::fs::read(&s.path).map_err(err)?, password.as_bytes(), &kf, kdf()).map_err(err)?;
-        if check.items().len() != v.items().len() || file_version(&std::fs::read(&s.path).map_err(err)?) != Ok(2) {
+        if check.items().len() != v.items().len() || file_version(&std::fs::read(&s.path).map_err(err)?) != Ok(CURRENT_VERSION) {
             return Err("the upgraded vault didn't check out; nothing was lost, the backup is untouched".into());
         }
         remember_key_file(&s.dir, &kf_path, &kf)?;
