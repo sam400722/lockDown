@@ -43,8 +43,8 @@ downgraded settings, export/import merging) and `python tests/e2e_desktop.py` (d
 
 ## Run
 
-From Git Bash: `./start.sh` opens the desktop app (reloads when the interface changes), `./start.sh build` makes
-the Windows installer, `./start.sh test` runs every test.
+Double-click `run.bat`, or from a terminal: `run.bat` opens the desktop app (reloads when the interface
+changes), `run.bat build` makes the Windows installer, `run.bat test` runs every test.
 
 ## Build
 

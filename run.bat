@@ -1,0 +1,51 @@
+@echo off
+rem Starts the lockDown desktop app. Double-click it, or from a terminal:
+rem   run.bat          open the app (dev mode: reloads when the interface files change)
+rem   run.bat build    build the Windows installer into target\release\bundle\nsis\
+rem   run.bat test     run all the tests (core, app, and the end-to-end test of the real window)
+setlocal
+cd /d "%~dp0"
+set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
+
+where cargo >nul 2>nul || (
+    echo Rust isn't installed ^(no cargo^). Install it from https://rustup.rs
+    pause & exit /b 1
+)
+cargo tauri --version >nul 2>nul || (
+    echo The Tauri CLI is missing. Install it with: cargo install tauri-cli --version "^2" --locked
+    pause & exit /b 1
+)
+
+set "MODE=%~1"
+if "%MODE%"=="" set "MODE=run"
+
+if /i "%MODE%"=="run" (
+    cd app\src-tauri
+    cargo tauri dev
+    goto :end
+)
+if /i "%MODE%"=="build" (
+    pushd app\src-tauri
+    cargo tauri build
+    popd
+    dir /b target\release\bundle\nsis\*.exe
+    goto :end
+)
+if /i "%MODE%"=="test" (
+    cargo test --release -p lockdown-core || goto :fail
+    cargo test --release -p lockdown || goto :fail
+    cargo build -p lockdown || goto :fail
+    python tests\e2e_desktop.py || goto :fail
+    goto :end
+)
+echo usage: run.bat [run^|build^|test]
+exit /b 2
+
+:fail
+echo.
+echo Something failed, see above.
+pause
+exit /b 1
+
+:end
+endlocal
