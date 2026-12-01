@@ -1,41 +1,50 @@
 //! lockDown's core: the vault file format, the items it holds, and moving them between devices.
 //! The desktop app and the Android app both run exactly this code.
 //!
-//! # File format (`.lockdown`), identical on every device
+//! # File format (`.lockdown`, version 2: Paranoid), identical on every device. See PARANOID.md.
 //!
 //! ```text
-//! "LOCKDOWN" | version u8 = 1 | header length u32 LE | header JSON {kdf, salt}
-//!            | wrapped length u32 LE | wrapped vault key | body
+//! "LOCKDOWN" | version u8 = 2 | header length u32 LE | header JSON
+//!            | wrapped length u32 LE | sealed vault key | sealed body
 //! ```
 //!
-//! * root key   = Argon2id(master password, salt, kdf)
-//! * KEK        = HKDF(root key, "key encryption key")
-//! * wrapped    = seal(KEK, everything before it, vault key)      -- changing the password re-wraps only this
-//! * body       = seal(HKDF(vault key, "vault body"), everything before it, padded JSON of the items)
+//! * KEK roots  = Argon2id(password) and scrypt(password), each mixed with the key file   (paranoid.rs)
+//! * wrapped    = seal(KEK roots, everything before it, 64-byte random vault key)         (cascade.rs)
+//! * body       = seal(roots from the vault key, everything before it, padded JSON of the items)
 //!
-//! Every byte of the file is authenticated: the header (including the Argon2 settings) by both seals, so a
-//! file can't be quietly downgraded. The body is padded to a size bucket so its length doesn't give away how
-//! many items it holds. Names, URLs and notes are all inside the body; nothing about the items is readable.
-//! An export is simply a vault file under its own password, so the same code reads both.
+//! Every seal is four layers (AES-256-GCM-SIV from AWS-LC, XChaCha20-Poly1305, Serpent-256, Threefish-1024)
+//! under independent keys, plus a key commitment and an HMAC-SHA3-512. Every byte of the file is authenticated,
+//! including the header with all its settings, so a file can't be quietly downgraded. The body is padded to a
+//! size bucket so its length doesn't give away how many items it holds. An export is a vault file under its own
+//! password and the same key file, so the same code reads both.
+//!
+//! Paranoid is the only format the app writes. Version 1 (lockDown v0.1) is read by `legacy.rs` only, to upgrade
+//! old vaults and import old exports.
 
-pub mod crypto;
-pub mod paranoid;
 pub mod cascade;
+pub mod crypto;
+mod legacy;
+pub mod paranoid;
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub use crypto::KdfParams;
-use crypto::{derive_root, open, random_bytes, random_key, seal, subkey, Key};
+use crypto::random_bytes;
+pub use paranoid::{key_file_fingerprint, new_key_file, KeyFile, ScryptParams, KEY_FILE_LEN};
+use paranoid::{KdfSettings, Roots};
 
-const MAGIC: &[u8; 8] = b"LOCKDOWN";
-const VERSION: u8 = 1;
-const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+pub(crate) const MAGIC: &[u8; 8] = b"LOCKDOWN";
+const VERSION: u8 = 2;
+pub(crate) const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+
+/// The only layer list a version 2 file may name (PARANOID.md 5). Anything else is refused.
+const LAYERS: [&str; 4] = ["aes-256-gcm-siv", "xchacha20-poly1305", "serpent-256-ctr", "threefish-1024-ctr"];
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum Error {
-    #[error("wrong password")]
+    #[error("wrong password or key file")]
     WrongKey,
     #[error("the file was changed or damaged")]
     Tampered,
@@ -122,72 +131,152 @@ fn new_id() -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+fn new_salt() -> [u8; 32] {
+    let mut s = [0u8; 32];
+    random_bytes(&mut s);
+    s
+}
+
+// ---------------------------------------------------------------------------------------------- settings
+
+/// How hard unlocking is: Argon2id and scrypt settings, stored (authenticated) in every file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Kdf {
+    pub argon2: KdfParams,
+    pub scrypt: ScryptParams,
+}
+
+impl Kdf {
+    /// Desktop: Argon2id 1 GiB + scrypt 512 MiB, 2.25 s on the RTX 5080 PC (measured 2026-11-30).
+    pub const DESKTOP: Kdf = Kdf { argon2: KdfParams::DESKTOP, scrypt: ScryptParams::DESKTOP };
+    /// Phones: Argon2id 256 MiB + scrypt 128 MiB.
+    pub const MOBILE: Kdf = Kdf { argon2: KdfParams::MOBILE, scrypt: ScryptParams::MOBILE };
+    /// Tiny settings for tests only.
+    pub const TEST: Kdf = Kdf { argon2: KdfParams::TEST, scrypt: ScryptParams::TEST };
+}
+
+/// Which format a file is in: 2 (Paranoid) or 1 (lockDown v0.1, which needs upgrading).
+pub fn file_version(bytes: &[u8]) -> Result<u8, Error> {
+    if bytes.len() < 9 || &bytes[..8] != MAGIC {
+        return Err(Error::Format("missing LOCKDOWN marker"));
+    }
+    match bytes[8] {
+        legacy::VERSION | VERSION => Ok(bytes[8]),
+        _ => Err(Error::Format("made by a newer version of lockDown")),
+    }
+}
+
 // ---------------------------------------------------------------------------------------------- the vault
 
-/// An unlocked vault: the keys and the decrypted items, all wiped from memory when it is dropped (locked).
+/// An unlocked vault: the keys, the key file and the decrypted items, all wiped from memory when it is dropped
+/// (locked).
 pub struct Vault {
-    kdf: KdfParams,
-    salt: [u8; 32],
-    kek: Key,
-    vault_key: Key,
+    kdf: Kdf,
+    salt_a: [u8; 32],
+    salt_b: [u8; 32],
+    key_file: KeyFile,
+    kek: Roots,
+    vault_key: Zeroizing<[u8; 64]>,
     data: VaultData,
-    /// Opened from a file without a vault id (v0.1.1 or older): save it soon so the id sticks.
-    upgraded: bool,
+    /// Opened from an older file (v1, or without a vault id): save it soon so the upgrade sticks.
+    needs_save: bool,
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Header {
-    kdf: KdfParams,
-    salt: String,
+    mode: String,
+    layers: Vec<String>,
+    ld1: bool,
+    argon2: KdfParams,
+    scrypt: ScryptParams,
+    salt_a: String,
+    salt_b: String,
+    factor: String,
+}
+
+fn random_vault_key() -> Zeroizing<[u8; 64]> {
+    let mut k = Zeroizing::new([0u8; 64]);
+    random_bytes(k.as_mut());
+    k
 }
 
 impl Vault {
-    /// A new, empty vault under `password`.
-    pub fn create(password: &[u8], kdf: KdfParams) -> Result<Vault, Error> {
-        let mut salt = [0u8; 32];
-        random_bytes(&mut salt);
-        let kek = subkey(&*derive_root(password, &salt, &kdf)?, b"key encryption key");
+    /// A new, empty vault under `password` and `key_file`.
+    pub fn create(password: &[u8], key_file: &[u8; KEY_FILE_LEN], kdf: Kdf) -> Result<Vault, Error> {
         let data = VaultData { items: Vec::new(), vault_id: new_id(), generation: 0 };
-        Ok(Vault { kdf, salt, kek, vault_key: random_key(), data, upgraded: false })
+        Vault::with_data(password, key_file, kdf, data)
     }
 
-    /// Reads the Argon2 settings of a file without the password, e.g. to warn that unlocking will be slow.
-    pub fn peek_kdf(bytes: &[u8]) -> Result<KdfParams, Error> {
-        Ok(parse(bytes)?.header.kdf)
+    /// Fresh salts and a fresh vault key around existing items.
+    fn with_data(password: &[u8], key_file: &[u8; KEY_FILE_LEN], kdf: Kdf, data: VaultData) -> Result<Vault, Error> {
+        let (salt_a, salt_b) = (new_salt(), new_salt());
+        let s = KdfSettings { argon2: &kdf.argon2, salt_a: &salt_a, scrypt: &kdf.scrypt, salt_b: &salt_b };
+        let kek = Roots::from_password(password, key_file, s)?;
+        Ok(Vault {
+            kdf,
+            salt_a,
+            salt_b,
+            key_file: Zeroizing::new(*key_file),
+            kek,
+            vault_key: random_vault_key(),
+            data,
+            needs_save: false,
+        })
     }
 
-    /// Unlocks a vault (or export) file.
-    pub fn open(bytes: &[u8], password: &[u8]) -> Result<Vault, Error> {
+    /// Unlocks a vault (or export) file. A version 1 file (lockDown v0.1, password only) is opened with the
+    /// password and upgraded in memory: it gets this key file and fresh Paranoid keys made with `upgrade_kdf`,
+    /// and [`Vault::needs_save`] says so until it's saved.
+    pub fn open(bytes: &[u8], password: &[u8], key_file: &[u8; KEY_FILE_LEN], upgrade_kdf: Kdf) -> Result<Vault, Error> {
+        if file_version(bytes)? == legacy::VERSION {
+            let mut data = legacy::open_v1(bytes, password)?;
+            if data.vault_id.is_empty() {
+                data.vault_id = new_id();
+            }
+            let mut v = Vault::with_data(password, key_file, upgrade_kdf, data)?;
+            v.needs_save = true;
+            return Ok(v);
+        }
         let f = parse(bytes)?;
-        let salt: [u8; 32] = B64
-            .decode(&f.header.salt)
-            .ok()
-            .and_then(|s| s.try_into().ok())
-            .ok_or(Error::Format("bad salt"))?;
-        let kek = subkey(&*derive_root(password, &salt, &f.header.kdf)?, b"key encryption key");
-        let vk = open(&kek, f.wrap_aad, f.wrapped)?;
-        let vault_key: Key = Zeroizing::new(vk.as_slice().try_into().map_err(|_| Error::Tampered)?);
-        let padded = open(&subkey(&vault_key, b"vault body"), f.body_aad, f.body)?;
+        let kek = Roots::from_password(
+            password,
+            key_file,
+            KdfSettings { argon2: &f.kdf.argon2, salt_a: &f.salt_a, scrypt: &f.kdf.scrypt, salt_b: &f.salt_b },
+        )?;
+        let vk = cascade::open(&kek, f.wrap_aad, f.wrapped)?;
+        let vault_key: Zeroizing<[u8; 64]> = Zeroizing::new(vk.as_slice().try_into().map_err(|_| Error::Tampered)?);
+        let padded = cascade::open(&Roots::from_vault_key(&vault_key), f.body_aad, f.body)?;
         let mut data = unpad(&padded)?;
-        let upgraded = data.vault_id.is_empty();
-        if upgraded {
+        let needs_save = data.vault_id.is_empty();
+        if needs_save {
             data.vault_id = new_id();
         }
-        Ok(Vault { kdf: f.header.kdf, salt, kek, vault_key, data, upgraded })
+        Ok(Vault { kdf: f.kdf, salt_a: f.salt_a, salt_b: f.salt_b, key_file: Zeroizing::new(*key_file), kek, vault_key, data, needs_save })
     }
 
     /// The encrypted file, ready to write to disk. Fresh nonces every time.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let header = serde_json::to_vec(&Header { kdf: self.kdf, salt: B64.encode(self.salt) }).expect("header JSON");
+        let header = Header {
+            mode: "paranoid".into(),
+            layers: LAYERS.iter().map(|s| s.to_string()).collect(),
+            ld1: false,
+            argon2: self.kdf.argon2,
+            scrypt: self.kdf.scrypt,
+            salt_a: B64.encode(self.salt_a),
+            salt_b: B64.encode(self.salt_b),
+            factor: "keyfile".into(),
+        };
+        let header = serde_json::to_vec(&header).expect("header JSON");
         let mut out = Vec::new();
         out.extend_from_slice(MAGIC);
         out.push(VERSION);
         out.extend_from_slice(&(header.len() as u32).to_le_bytes());
         out.extend_from_slice(&header);
-        let wrapped = seal(&self.kek, &out, self.vault_key.as_ref());
+        let wrapped = cascade::seal(&self.kek, &out, self.vault_key.as_ref());
         out.extend_from_slice(&(wrapped.len() as u32).to_le_bytes());
         out.extend_from_slice(&wrapped);
-        let body = seal(&subkey(&self.vault_key, b"vault body"), &out, &pad(&self.data));
+        let body = cascade::seal(&Roots::from_vault_key(&self.vault_key), &out, &pad(&self.data));
         out.extend_from_slice(&body);
         out
     }
@@ -195,17 +284,17 @@ impl Vault {
     /// The next version of the file: bumps the save counter, then encrypts. Use this to save over the vault.
     pub fn next_bytes(&mut self) -> Vec<u8> {
         self.data.generation += 1;
-        self.upgraded = false;
+        self.needs_save = false;
         self.to_bytes()
     }
 
-    pub fn kdf(&self) -> KdfParams {
+    pub fn kdf(&self) -> Kdf {
         self.kdf
     }
 
-    /// Whether this vault came from an older file without an id and should be saved to record one.
+    /// Whether this vault came from an older file (v1, or without an id) and should be saved now.
     pub fn needs_save(&self) -> bool {
-        self.upgraded
+        self.needs_save
     }
 
     /// What a device should remember after opening or saving this vault.
@@ -228,16 +317,18 @@ impl Vault {
         }
     }
 
-    /// New master password (and optionally new Argon2 settings). Also replaces the vault key with a fresh random
-    /// one, so the next save re-encrypts everything under keys that have nothing to do with the old ones: someone
-    /// who ever got hold of the old vault key (or the old password) can't read anything saved after the change.
-    pub fn change_password(&mut self, new_password: &[u8], kdf: KdfParams) -> Result<(), Error> {
-        let mut salt = [0u8; 32];
-        random_bytes(&mut salt);
-        self.kek = subkey(&*derive_root(new_password, &salt, &kdf)?, b"key encryption key");
-        self.salt = salt;
+    /// New master password (and optionally new settings). Also replaces the vault key with a fresh random one, so
+    /// the next save re-encrypts everything under keys that have nothing to do with the old ones: someone who
+    /// ever got hold of the old vault key (or the old password) can't read anything saved after the change.
+    /// The key file stays the same.
+    pub fn change_password(&mut self, new_password: &[u8], kdf: Kdf) -> Result<(), Error> {
+        let (salt_a, salt_b) = (new_salt(), new_salt());
+        let s = KdfSettings { argon2: &kdf.argon2, salt_a: &salt_a, scrypt: &kdf.scrypt, salt_b: &salt_b };
+        self.kek = Roots::from_password(new_password, &self.key_file, s)?;
+        self.salt_a = salt_a;
+        self.salt_b = salt_b;
         self.kdf = kdf;
-        self.vault_key = random_key(); // the old key is wiped as it's dropped
+        self.vault_key = random_vault_key(); // the old key is wiped as it's dropped
         Ok(())
     }
 
@@ -286,18 +377,24 @@ impl Vault {
 
     // ------------------------------------------------------------------ moving between devices
 
-    /// An export file of every item (and deletion) under its own password and fresh keys, for another device.
-    pub fn export(&self, password: &[u8], kdf: KdfParams) -> Result<Vec<u8>, Error> {
-        let mut v = Vault::create(password, kdf)?;
-        v.data.items = self.data.items.clone();
-        Ok(v.to_bytes())
+    /// An export file of every item (and deletion) under its own password, the **same key file** (PARANOID.md
+    /// 7.3) and fresh keys, for another device.
+    pub fn export(&self, password: &[u8]) -> Result<Vec<u8>, Error> {
+        let data = VaultData { items: self.data.items.clone(), vault_id: new_id(), generation: 0 };
+        Ok(Vault::with_data(password, &self.key_file, self.kdf, data)?.to_bytes())
     }
 
-    /// Merges an export (or another vault file) into this vault. For an item on both sides, the more recently
-    /// changed copy wins, so importing back and forth never loses an edit. Deletions carry over.
+    /// Merges an export (or another vault file) into this vault. A Paranoid export needs this vault's key file;
+    /// an old v0.1 export opens with its password alone. For an item on both sides, the more recently changed copy
+    /// wins, so importing back and forth never loses an edit. Deletions carry over.
     pub fn import(&mut self, bytes: &[u8], password: &[u8]) -> Result<MergeReport, Error> {
-        let other = Vault::open(bytes, password)?;
-        Ok(self.merge(&other.data))
+        let data = if file_version(bytes)? == legacy::VERSION {
+            legacy::open_v1(bytes, password)?
+        } else {
+            let other = Vault::open(bytes, password, &self.key_file, self.kdf)?;
+            other.data.clone()
+        };
+        Ok(self.merge(&data))
     }
 
     fn merge(&mut self, other: &VaultData) -> MergeReport {
@@ -323,38 +420,55 @@ impl Vault {
 // ---------------------------------------------------------------------------------------------- parsing & padding
 
 struct Parsed<'a> {
-    header: Header,
+    kdf: Kdf,
+    salt_a: [u8; 32],
+    salt_b: [u8; 32],
     wrap_aad: &'a [u8],
     wrapped: &'a [u8],
     body_aad: &'a [u8],
     body: &'a [u8],
 }
 
-fn read_u32(b: &[u8], at: usize) -> Result<usize, Error> {
+pub(crate) fn read_u32(b: &[u8], at: usize) -> Result<usize, Error> {
     b.get(at..at + 4)
         .map(|s| u32::from_le_bytes(s.try_into().unwrap()) as usize)
         .ok_or(Error::Format("file is cut short"))
 }
 
+fn salt(s: &str) -> Result<[u8; 32], Error> {
+    B64.decode(s).ok().and_then(|s| s.try_into().ok()).ok_or(Error::Format("bad salt"))
+}
+
+/// Reads a version 2 file's layout and header, refusing anything that isn't exactly Paranoid as specified:
+/// other layers, LD-1, another factor, or unreasonable settings (PARANOID.md 5). Cheap: runs before the KDFs.
 fn parse(b: &[u8]) -> Result<Parsed<'_>, Error> {
-    if b.len() < 9 || &b[..8] != MAGIC {
-        return Err(Error::Format("missing LOCKDOWN marker"));
-    }
-    if b[8] != VERSION {
-        return Err(Error::Format("made by a newer version of lockDown"));
+    if file_version(b)? != VERSION {
+        return Err(Error::Format("not a version 2 lockDown file"));
     }
     let hlen = read_u32(b, 9)?;
     let hend = 13usize.checked_add(hlen).filter(|&e| e <= b.len() && hlen <= 4096).ok_or(Error::Format("bad header"))?;
-    let header: Header = serde_json::from_slice(&b[13..hend]).map_err(|_| Error::Format("bad header"))?;
-    header.kdf.check()?;
+    let h: Header = serde_json::from_slice(&b[13..hend]).map_err(|_| Error::Format("bad header"))?;
+    if h.mode != "paranoid" || h.layers != LAYERS || h.ld1 || h.factor != "keyfile" {
+        return Err(Error::Format("unsupported encryption settings"));
+    }
+    h.argon2.check()?;
+    h.scrypt.check()?;
     let wlen = read_u32(b, hend)?;
     let wend = (hend + 4).checked_add(wlen).filter(|&e| e <= b.len()).ok_or(Error::Format("file is cut short"))?;
-    Ok(Parsed { header, wrap_aad: &b[..hend], wrapped: &b[hend + 4..wend], body_aad: &b[..wend], body: &b[wend..] })
+    Ok(Parsed {
+        kdf: Kdf { argon2: h.argon2, scrypt: h.scrypt },
+        salt_a: salt(&h.salt_a)?,
+        salt_b: salt(&h.salt_b)?,
+        wrap_aad: &b[..hend],
+        wrapped: &b[hend + 4..wend],
+        body_aad: &b[..wend],
+        body: &b[wend..],
+    })
 }
 
 /// JSON of the items, prefixed with its length and zero-padded to a size bucket: powers of two from 4 KiB to
 /// 1 MiB, then whole MiB. The plaintext buffer is wiped after sealing.
-fn pad(data: &VaultData) -> Zeroizing<Vec<u8>> {
+pub(crate) fn pad(data: &VaultData) -> Zeroizing<Vec<u8>> {
     let json = Zeroizing::new(serde_json::to_vec(data).expect("items JSON"));
     let need = json.len() + 8;
     let size = if need <= 1 << 20 { need.next_power_of_two().max(4096) } else { need.div_ceil(1 << 20) << 20 };
@@ -365,7 +479,7 @@ fn pad(data: &VaultData) -> Zeroizing<Vec<u8>> {
     out
 }
 
-fn unpad(p: &[u8]) -> Result<VaultData, Error> {
+pub(crate) fn unpad(p: &[u8]) -> Result<VaultData, Error> {
     let len = p.get(..8).map(|s| u64::from_le_bytes(s.try_into().unwrap()) as usize).ok_or(Error::Tampered)?;
     let json = p.get(8..8usize.saturating_add(len)).ok_or(Error::Tampered)?;
     serde_json::from_slice(json).map_err(|_| Error::Format("unreadable items"))

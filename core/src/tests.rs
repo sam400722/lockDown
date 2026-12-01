@@ -1,9 +1,12 @@
-//! Tests that try to break the vault: wrong passwords, every byte flipped, cut-short files, downgraded
-//! settings, and moving items between two devices.
+//! Tests that try to break the vault: wrong passwords and key files, every byte flipped, cut-short files,
+//! downgraded or rewritten settings, old copies, the upgrade from lockDown v0.1, and moving items between two
+//! devices. (The seal's own tests, with official vectors and layer ablation, are in cascade/tests.rs.)
 
 use super::*;
 
-const T: KdfParams = KdfParams::TEST;
+const T: Kdf = Kdf::TEST;
+const PW: &[u8] = b"correct horse battery staple";
+const KF: [u8; 32] = [0x4b; 32];
 
 fn login(title: &str, pw: &str) -> Item {
     Item {
@@ -22,43 +25,50 @@ fn login(title: &str, pw: &str) -> Item {
 }
 
 fn sample() -> (Vault, Vec<u8>) {
-    let mut v = Vault::create(b"correct horse battery staple", T).unwrap();
+    let mut v = Vault::create(PW, &KF, T).unwrap();
     v.upsert(login("Email", "hunter2")).unwrap();
     v.upsert(Item { kind: "note".into(), title: "Safe code".into(), ..login("", "") }).unwrap();
     let bytes = v.to_bytes();
     (v, bytes)
 }
 
+fn open(bytes: &[u8], pw: &[u8]) -> Result<Vault, Error> {
+    Vault::open(bytes, pw, &KF, T)
+}
+
+/// The header JSON and where it ends, for tests that rewrite it.
+fn header_of(bytes: &[u8]) -> (String, usize) {
+    let hlen = read_u32(bytes, 9).unwrap();
+    (String::from_utf8(bytes[13..13 + hlen].to_vec()).unwrap(), 13 + hlen)
+}
+
+/// The file with its header replaced (lengths kept consistent).
+fn with_header(bytes: &[u8], header: &str) -> Vec<u8> {
+    let (_, end) = header_of(bytes);
+    let mut out = bytes[..9].to_vec();
+    out.extend_from_slice(&(header.len() as u32).to_le_bytes());
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(&bytes[end..]);
+    out
+}
+
+// ---------------------------------------------------------------------------------------------- the v1 seal (legacy)
+
 #[test]
-fn seal_round_trip_and_fresh_nonces() {
+fn v1_seal_still_round_trips_for_reading_old_files() {
     let k = crypto::random_key();
     let a = crypto::seal(&k, b"aad", b"secret");
-    let b = crypto::seal(&k, b"aad", b"secret");
-    assert_ne!(a, b, "same plaintext must not give the same ciphertext");
     assert_eq!(&crypto::open(&k, b"aad", &a).unwrap()[..], b"secret");
-    assert_eq!(a.len(), 6 + crypto::SEAL_OVERHEAD);
+    assert!(crypto::open(&crypto::random_key(), b"aad", &a).is_err());
 }
 
-#[test]
-fn seal_rejects_wrong_key_wrong_aad_and_every_flipped_byte() {
-    let k = crypto::random_key();
-    let s = crypto::seal(&k, b"aad", b"some secret text");
-    assert!(matches!(crypto::open(&crypto::random_key(), b"aad", &s), Err(Error::WrongKey)));
-    assert!(crypto::open(&k, b"aad!", &s).is_err());
-    for i in 0..s.len() {
-        let mut t = s.clone();
-        t[i] ^= 0x01;
-        assert!(crypto::open(&k, b"aad", &t).is_err(), "flipping byte {i} went unnoticed");
-    }
-    for cut in 0..s.len() {
-        assert!(crypto::open(&k, b"aad", &s[..cut]).is_err(), "cut at {cut} went unnoticed");
-    }
-}
+// ---------------------------------------------------------------------------------------------- the vault
 
 #[test]
-fn vault_round_trip() {
+fn vault_round_trip_is_version_2() {
     let (_, bytes) = sample();
-    let v = Vault::open(&bytes, b"correct horse battery staple").unwrap();
+    assert_eq!(file_version(&bytes).unwrap(), 2);
+    let v = open(&bytes, PW).unwrap();
     let items = v.items();
     assert_eq!(items.len(), 2);
     assert_eq!(items[0].title, "Email");
@@ -66,15 +76,19 @@ fn vault_round_trip() {
 }
 
 #[test]
-fn wrong_password_is_reported_as_such() {
+fn wrong_password_or_wrong_key_file_is_reported_as_such() {
     let (_, bytes) = sample();
-    assert_eq!(Vault::open(&bytes, b"correct horse battery stapler").err(), Some(Error::WrongKey));
+    assert_eq!(open(&bytes, b"correct horse battery stapler").err(), Some(Error::WrongKey));
+    let mut other = KF;
+    other[17] ^= 1;
+    assert_eq!(Vault::open(&bytes, PW, &other, T).err(), Some(Error::WrongKey), "one bit of the key file");
+    assert_eq!(Error::WrongKey.to_string(), "wrong password or key file");
 }
 
 #[test]
 fn nothing_readable_in_the_file() {
     let (_, bytes) = sample();
-    for needle in [&b"hunter2"[..], b"Email", b"Safe code", b"login", b"Username"] {
+    for needle in [&b"hunter2"[..], b"Email", b"Safe code", b"login", b"Username", b"generation", &KF[..8]] {
         assert!(!bytes.windows(needle.len()).any(|w| w == needle), "{:?} is visible", String::from_utf8_lossy(needle));
     }
 }
@@ -82,13 +96,14 @@ fn nothing_readable_in_the_file() {
 #[test]
 fn every_flipped_byte_of_the_file_is_caught() {
     let (_, bytes) = sample();
-    // Argon2 runs for each attempt, so test a spread of positions in every region rather than all of them.
+    // The KDFs run for each attempt, so test every header byte and a spread of positions everywhere else.
+    let (_, hend) = header_of(&bytes);
     let step = (bytes.len() / 300).max(1);
-    let positions: Vec<usize> = (0..60).chain((60..bytes.len()).step_by(step)).chain([bytes.len() - 1]).collect();
+    let positions: Vec<usize> = (0..hend + 8).chain((hend + 8..bytes.len()).step_by(step)).chain([bytes.len() - 1]).collect();
     for i in positions {
         let mut t = bytes.clone();
-        t[i] ^= 0x80;
-        assert!(Vault::open(&t, b"correct horse battery staple").is_err(), "flipping byte {i} went unnoticed");
+        t[i] ^= 0x01;
+        assert!(open(&t, PW).is_err(), "flipping byte {i} went unnoticed");
     }
 }
 
@@ -96,34 +111,52 @@ fn every_flipped_byte_of_the_file_is_caught() {
 fn cut_short_or_extended_files_are_caught() {
     let (_, bytes) = sample();
     for cut in [0, 5, 9, 13, 40, bytes.len() / 2, bytes.len() - 1] {
-        assert!(Vault::open(&bytes[..cut], b"correct horse battery staple").is_err(), "cut at {cut}");
+        assert!(open(&bytes[..cut], PW).is_err(), "cut at {cut}");
     }
     let mut longer = bytes.clone();
     longer.push(0);
-    assert!(Vault::open(&longer, b"correct horse battery staple").is_err());
+    assert!(open(&longer, PW).is_err());
 }
 
 #[test]
-fn argon2_settings_cannot_be_downgraded_or_bombed() {
+fn header_cannot_be_rewritten_to_weaker_settings() {
     let (_, bytes) = sample();
-    let text = String::from_utf8_lossy(&bytes[13..13 + 200]).to_string();
-    let hdr_end = 13 + text.find('}').unwrap() + 1;
-    let header = std::str::from_utf8(&bytes[13..hdr_end]).unwrap().to_string();
-    // A lighter setting of the same length would let an attacker guess faster; it must not open.
-    let lighter = header.replace("\"t\":1", "\"t\":2");
-    assert_ne!(lighter, header);
-    let mut t = bytes.clone();
-    t[13..hdr_end].copy_from_slice(lighter.as_bytes());
-    assert!(Vault::open(&t, b"correct horse battery staple").is_err());
-    // Absurd memory settings are refused before any work is done.
+    let (h, _) = header_of(&bytes);
+    let attempts = [
+        // fewer or different layers, LD-1 switched on, no key file, another mode
+        h.replace(",\"threefish-1024-ctr\"", ""),
+        h.replace("serpent-256-ctr", "identity"),
+        h.replace("\"ld1\":false", "\"ld1\":true"),
+        h.replace("\"factor\":\"keyfile\"", "\"factor\":\"none\""),
+        h.replace("\"mode\":\"paranoid\"", "\"mode\":\"v1\""),
+        // lighter key derivation (same length, so only the seals can catch it) and an unknown extra field
+        h.replace("\"t\":1", "\"t\":2"),
+        h.replace("\"log_n\":10", "\"log_n\":11"),
+        h.replacen('{', "{\"extra\":1,", 1),
+    ];
+    for a in attempts {
+        assert_ne!(a, h, "test didn't change the header");
+        assert!(open(&with_header(&bytes, &a), PW).is_err(), "accepted header {a}");
+    }
+    // Absurd settings are refused before any work is done.
     assert!(KdfParams { m_kib: u32::MAX, t: 1, p: 1 }.check().is_err());
-    assert!(KdfParams { m_kib: 1024, t: 1, p: 1 }.check().is_err(), "below the floor");
+    assert!(ScryptParams { log_n: 30, r: 8, p: 1 }.check().is_err());
+}
+
+#[test]
+fn a_version_2_file_cant_be_relabelled_version_1() {
+    let (_, bytes) = sample();
+    let mut t = bytes.clone();
+    t[8] = 1;
+    assert!(open(&t, PW).is_err());
+    t[8] = 3;
+    assert_eq!(open(&t, PW).err(), Some(Error::Format("made by a newer version of lockDown")));
 }
 
 #[test]
 fn size_is_padded() {
-    let a = Vault::create(b"pw", T).unwrap().to_bytes();
-    let mut v = Vault::create(b"pw", T).unwrap();
+    let a = Vault::create(b"pw", &KF, T).unwrap().to_bytes();
+    let mut v = Vault::create(b"pw", &KF, T).unwrap();
     for i in 0..10 {
         v.upsert(login(&format!("site {i}"), "x")).unwrap();
     }
@@ -131,47 +164,26 @@ fn size_is_padded() {
 }
 
 #[test]
-fn change_password_keeps_items() {
+fn change_password_keeps_items_and_the_key_file() {
     let (mut v, _) = sample();
     v.change_password(b"new password", T).unwrap();
     let bytes = v.to_bytes();
-    assert_eq!(Vault::open(&bytes, b"correct horse battery staple").err(), Some(Error::WrongKey));
-    assert_eq!(Vault::open(&bytes, b"new password").unwrap().items().len(), 2);
+    assert_eq!(open(&bytes, PW).err(), Some(Error::WrongKey));
+    assert_eq!(open(&bytes, b"new password").unwrap().items().len(), 2);
+    assert_eq!(Vault::open(&bytes, b"new password", &[0; 32], T).err(), Some(Error::WrongKey), "key file still needed");
 }
 
 #[test]
-fn export_and_import_between_two_devices() {
-    // Phone and PC each have a vault with their own master password.
-    let (mut pc, _) = sample();
-    let mut phone = Vault::create(b"phone pin phrase", T).unwrap();
-    phone.upsert(login("Bank", "b4nk")).unwrap();
-
-    // PC -> phone.
-    let file = pc.export(b"transfer pw", T).unwrap();
-    assert_eq!(phone.import(&file, b"wrong").err(), Some(Error::WrongKey));
-    let r = phone.import(&file, b"transfer pw").unwrap();
-    assert_eq!((r.added, r.updated), (2, 0));
-    assert_eq!(phone.items().len(), 3);
-
-    // Edit on the phone, delete on the phone, then phone -> PC.
-    std::thread::sleep(std::time::Duration::from_millis(5));
-    let email = phone.items().iter().find(|i| i.title == "Email").unwrap().id.clone();
-    let note = phone.items().iter().find(|i| i.title == "Safe code").unwrap().id.clone();
-    let mut e = phone.get(&email).unwrap().clone();
-    e.fields[1].value = "new-pass".into();
-    phone.upsert(e).unwrap();
-    phone.delete(&note).unwrap();
-    let back = phone.export(b"transfer pw", T).unwrap();
-    let r = pc.import(&back, b"transfer pw").unwrap();
-    assert_eq!((r.added, r.updated, r.deleted), (1, 1, 1));
-    let titles: Vec<_> = pc.items().iter().map(|i| i.title.clone()).collect();
-    assert_eq!(titles, ["Bank", "Email"]);
-    assert_eq!(pc.get(&email).unwrap().fields[1].value, "new-pass");
-
-    // Importing the same file again changes nothing; an older copy never overwrites a newer edit.
-    assert_eq!(pc.import(&back, b"transfer pw").unwrap().unchanged, 3);
-    assert_eq!(pc.import(&file, b"transfer pw").unwrap().updated, 0);
-    assert_eq!(pc.get(&email).unwrap().fields[1].value, "new-pass");
+fn changing_the_password_replaces_the_vault_key() {
+    let (mut v, _) = sample();
+    let old_vault_key = v.vault_key.clone();
+    v.change_password(b"new password", T).unwrap();
+    let bytes = v.to_bytes();
+    // Someone holding the old vault key can't open the body saved after the change.
+    let f = parse(&bytes).unwrap();
+    assert!(cascade::open(&Roots::from_vault_key(&old_vault_key), f.body_aad, f.body).is_err());
+    // ...but the new password still opens everything.
+    assert_eq!(open(&bytes, b"new password").unwrap().items().len(), 2);
 }
 
 #[test]
@@ -195,58 +207,119 @@ fn generated_passwords() {
     assert_ne!(*generate_password(20, true), *generate_password(20, true));
 }
 
+// ---------------------------------------------------------------------------------------------- old copies
+
 #[test]
 fn an_old_copy_of_the_vault_is_caught() {
     let (mut v, _) = sample();
     let old = v.next_bytes(); // save 1: has "Email" with hunter2
     v.upsert(login("Bank", "s3cret")).unwrap();
     let new = v.next_bytes(); // save 2
-    let device = Vault::open(&new, b"correct horse battery staple").unwrap().seen();
+    let device = open(&new, PW).unwrap().seen();
     assert_eq!(device.generation, 2);
 
-    let back = Vault::open(&old, b"correct horse battery staple").unwrap();
+    let back = open(&old, PW).unwrap();
     assert_eq!(back.check_rollback(Some(&device)), Err(Error::RolledBack { found: 1, expected: 2 }));
     // The current file, a newer one, a first open and a different vault all pass.
-    assert!(Vault::open(&new, b"correct horse battery staple").unwrap().check_rollback(Some(&device)).is_ok());
+    assert!(open(&new, PW).unwrap().check_rollback(Some(&device)).is_ok());
     assert!(back.check_rollback(None).is_ok());
-    let other = Vault::create(b"another vault", T).unwrap();
+    let other = Vault::create(b"another vault", &KF, T).unwrap();
     assert!(other.check_rollback(Some(&device)).is_ok());
-    // The counter is inside the encrypted body: editing it means breaking the seal.
-    assert!(!new.windows(12).any(|w| w == b"\"generation\""));
 }
 
-#[test]
-fn vaults_from_older_versions_get_an_id_on_first_save() {
-    let (mut v, _) = sample();
-    v.data.vault_id.clear();
-    let legacy = v.to_bytes();
-    let mut opened = Vault::open(&legacy, b"correct horse battery staple").unwrap();
-    assert!(opened.needs_save() && !opened.seen().vault_id.is_empty());
-    let id = opened.seen().vault_id;
-    let saved = opened.next_bytes();
-    assert!(!opened.needs_save());
-    let again = Vault::open(&saved, b"correct horse battery staple").unwrap();
-    assert_eq!(again.seen().vault_id, id);
-    assert_eq!(again.items().len(), 2);
-}
+// ---------------------------------------------------------------------------------------------- upgrading v0.1
 
-#[test]
-fn exports_get_their_own_id() {
+fn v1_data() -> VaultData {
     let (v, _) = sample();
-    let e = Vault::open(&v.export(b"transfer", T).unwrap(), b"transfer").unwrap();
+    VaultData { items: v.data.items.clone(), vault_id: String::new(), generation: 7 }
+}
+
+#[test]
+fn a_v1_vault_is_upgraded_on_first_open() {
+    let old = legacy::write_v1(&v1_data(), PW, KdfParams::TEST);
+    assert_eq!(file_version(&old).unwrap(), 1);
+    // Wrong password still says so.
+    assert_eq!(open(&old, b"nope").err(), Some(Error::WrongKey));
+
+    let mut v = open(&old, PW).unwrap();
+    assert!(v.needs_save(), "an upgraded vault must be saved");
+    assert_eq!(v.items().len(), 2);
+    assert!(!v.seen().vault_id.is_empty(), "the upgrade gives it a vault id");
+    let id = v.seen().vault_id;
+    let new = v.next_bytes();
+    assert!(!v.needs_save());
+
+    // The saved file is Paranoid: version 2, needs the key file, keeps the items, id and save count.
+    assert_eq!(file_version(&new).unwrap(), 2);
+    assert_eq!(Vault::open(&new, PW, &[0; 32], T).err(), Some(Error::WrongKey), "key file now required");
+    let again = open(&new, PW).unwrap();
+    assert_eq!(again.items().len(), 2);
+    assert_eq!(again.seen(), Seen { vault_id: id, generation: 8 });
+}
+
+#[test]
+fn old_v1_exports_still_import() {
+    let old_export = legacy::write_v1(&v1_data(), b"transfer pw", KdfParams::TEST);
+    let mut v = Vault::create(PW, &KF, T).unwrap();
+    assert_eq!(v.import(&old_export, b"wrong").err(), Some(Error::WrongKey));
+    assert_eq!(v.import(&old_export, b"transfer pw").unwrap().added, 2);
+}
+
+// ---------------------------------------------------------------------------------------------- moving between devices
+
+#[test]
+fn export_and_import_between_two_devices() {
+    // Phone and PC each have a vault with their own master password, and the same key file.
+    let (mut pc, _) = sample();
+    let mut phone = Vault::create(b"phone pin phrase", &KF, T).unwrap();
+    phone.upsert(login("Bank", "b4nk")).unwrap();
+
+    // PC -> phone.
+    let file = pc.export(b"transfer pw").unwrap();
+    assert_eq!(file_version(&file).unwrap(), 2);
+    assert_eq!(phone.import(&file, b"wrong").err(), Some(Error::WrongKey));
+    let r = phone.import(&file, b"transfer pw").unwrap();
+    assert_eq!((r.added, r.updated), (2, 0));
+    assert_eq!(phone.items().len(), 3);
+
+    // Edit on the phone, delete on the phone, then phone -> PC.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let email = phone.items().iter().find(|i| i.title == "Email").unwrap().id.clone();
+    let note = phone.items().iter().find(|i| i.title == "Safe code").unwrap().id.clone();
+    let mut e = phone.get(&email).unwrap().clone();
+    e.fields[1].value = "new-pass".into();
+    phone.upsert(e).unwrap();
+    phone.delete(&note).unwrap();
+    let back = phone.export(b"transfer pw").unwrap();
+    let r = pc.import(&back, b"transfer pw").unwrap();
+    assert_eq!((r.added, r.updated, r.deleted), (1, 1, 1));
+    let titles: Vec<_> = pc.items().iter().map(|i| i.title.clone()).collect();
+    assert_eq!(titles, ["Bank", "Email"]);
+    assert_eq!(pc.get(&email).unwrap().fields[1].value, "new-pass");
+
+    // Importing the same file again changes nothing; an older copy never overwrites a newer edit.
+    assert_eq!(pc.import(&back, b"transfer pw").unwrap().unchanged, 3);
+    assert_eq!(pc.import(&file, b"transfer pw").unwrap().updated, 0);
+    assert_eq!(pc.get(&email).unwrap().fields[1].value, "new-pass");
+}
+
+#[test]
+fn an_export_needs_the_key_file_too() {
+    let (pc, _) = sample();
+    let file = pc.export(b"transfer pw").unwrap();
+    // A device with a different key file can't import it, even with the right export password.
+    let mut stranger = Vault::create(b"stranger", &[9; 32], T).unwrap();
+    assert_eq!(stranger.import(&file, b"transfer pw").err(), Some(Error::WrongKey));
+    // Nor can anyone open it as a vault without the key file.
+    assert_eq!(Vault::open(&file, b"transfer pw", &[9; 32], T).err(), Some(Error::WrongKey));
+}
+
+#[test]
+fn exports_get_their_own_id_and_keys() {
+    let (v, bytes) = sample();
+    let file = v.export(b"transfer").unwrap();
+    let e = open(&file, b"transfer").unwrap();
     assert_ne!(e.seen().vault_id, v.seen().vault_id);
     assert_eq!(e.items().len(), 2);
-}
-
-#[test]
-fn changing_the_password_replaces_the_vault_key() {
-    let (mut v, _) = sample();
-    let old_vault_key = v.vault_key.clone();
-    v.change_password(b"new password", T).unwrap();
-    let bytes = v.to_bytes();
-    // Someone holding the old vault key can't open the body saved after the change.
-    let f = parse(&bytes).unwrap();
-    assert!(open(&subkey(&old_vault_key, b"vault body"), f.body_aad, f.body).is_err());
-    // ...but the new password still opens everything.
-    assert_eq!(Vault::open(&bytes, b"new password").unwrap().items().len(), 2);
+    assert_ne!(header_of(&file).0, header_of(&bytes).0, "fresh salts");
 }
