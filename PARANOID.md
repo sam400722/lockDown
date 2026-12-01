@@ -1,6 +1,6 @@
-# Paranoid: specification (draft 4)
+# Paranoid: specification (draft 5)
 
-**Status: design only. Nothing here is implemented yet.** This is step 1 of the plan in
+**Status: being built.** Done: key derivation (sections 3 and 4), in `core/src/paranoid.rs`. Not yet: the layers, the file format, the app. This is step 1 of the plan in
 [RESEARCH.md](RESEARCH.md#1-the-paranoid-protocol): fix the exact construction, and the argument for it, before
 writing code. It will change as it gets reviewed; every change is recorded at the bottom.
 
@@ -74,7 +74,7 @@ Two memory-hard functions run **side by side** on the password, with separate sa
 
 ```
 A = Argon2id(pw, salt_a, m = 1 GiB, t = 3, p = 4)  → 64 bytes    (phones: m = 256 MiB, t = 4, p = 2)
-B = scrypt(pw, salt_b, N = 2^17, r = 8, p = 1)       → 64 bytes    (128 MiB; final N set by measurement, 9)
+B = scrypt(pw, salt_b, N = 2^19, r = 8, p = 1)       → 64 bytes    (512 MiB; phones: N = 2^17, 128 MiB)
 ```
 
 Side by side rather than chained, so each result is its own secret: `B` doesn't depend on `A`. An attacker must
@@ -119,8 +119,9 @@ pw, F ──(4.1)──► R_a, R_b ──K()──► KEK keys: kek-layer-1..4,
                         body keys: body-layer-1..4, body-mac, body-commit (and ld1 if enabled)
 ```
 
-The vault key `VK` is random. It is split into two halves that act as the two independent roots for the body
-keys, so here the combiner's keys are truly independent. As in v1, changing the password (or the key file) makes
+The vault key `VK` is random. Its two halves become the two roots for the body keys,
+`R'_a = HKDF-SHA512-Extract(salt = "lockDown paranoid v2 vault key salt", VK[0..32])` and
+`R'_b = HKDF-SHA3-512-Extract(same salt, VK[32..64])`, so here the combiner's keys are truly independent. As in v1, changing the password (or the key file) makes
 a **new `VK`** and re-encrypts everything (the rule added in commit `962da0b`).
 
 ## 5. The file (format version 2)
@@ -279,8 +280,8 @@ machine. The password and the key file remain the practical targets.
 
 | | v1 today | Paranoid target |
 |---|---|---|
-| Unlock time, desktop (every unlock, since Paranoid is always on) | 1.2 s (Argon2id) | at most 3 s (Argon2id plus scrypt, N chosen to fit) |
-| Unlock time, phone | 0.4 s (measured on this PC's preset) | at most 2 s, to measure on a real phone |
+| Unlock time, desktop (every unlock, since Paranoid is always on) | 1.24 s (Argon2id) | **2.25 s measured** (Argon2id 1 GiB + scrypt 512 MiB) |
+| Unlock time, phone | 0.35 s (phone preset, on this PC) | 0.60 s on this PC with the phone preset; a real phone still to measure |
 | Size added per seal | 100 bytes | 196 bytes (commit 32, four nonces 68, two tags 32, mac 64) |
 | Peak memory while unlocking | 1 GiB | 1 GiB (the two KDFs run one after another, so memory doesn't add up) |
 
@@ -330,7 +331,8 @@ v1 code stays untouched, and v1 files open exactly as before.
 
 ## 12. Open questions
 
-1. scrypt parameters: N = 2^17 is a starting point; fix by measuring on desktop and a real phone.
+1. scrypt parameters: desktop N = 2^19 measured (2026-11-30, 2.25 s total with Argon2id); the phone value
+   (N = 2^17) still needs a real phone.
 2. The full 8.2 argument, or a design change that makes it straightforward (for example authenticating each layer
    separately, at 16 to 64 more bytes per layer).
 3. Threefish-1024 in CTR mode with the nonce as the tweak: confirm against the crate's API and the Threefish
@@ -342,6 +344,8 @@ v1 code stays untouched, and v1 files open exactly as before.
 ## Changes
 
 - **Draft 1** (2026-11-30): first complete draft.
+- **Draft 5** (2026-11-30): measured scrypt settings (4.1, 9); how the vault key's halves become roots (4.3).
+  Key derivation implemented in `core/src/paranoid.rs`.
 - **Draft 4** (2026-11-30): how the desktop finds the key file: remembered path, then a fingerprint scan of
   removable drives, then browse or drop (7.2).
 - **Draft 3** (2026-11-30): Paranoid and the key file are always on: no switch, no v1 writer; creation requires

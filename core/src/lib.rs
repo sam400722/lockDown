@@ -19,6 +19,7 @@
 //! An export is simply a vault file under its own password, so the same code reads both.
 
 pub mod crypto;
+pub mod paranoid;
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
