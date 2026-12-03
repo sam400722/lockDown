@@ -2200,23 +2200,26 @@ dependencies = [
 
 [[package]]
 name = "lockdown"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "lockdown-core",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
+ "subtle",
  "tauri",
  "tauri-build",
  "tauri-plugin-clipboard-manager",
  "tauri-plugin-dialog",
  "tauri-plugin-fs",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
 [[package]]
 name = "lockdown-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aes-gcm-siv",
  "argon2",
@@ -2236,6 +2239,7 @@ dependencies = [
  "subtle",
  "thiserror 2.0.21",
  "threefish",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

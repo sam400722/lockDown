@@ -1,7 +1,8 @@
-// lockDown's page. Secrets stay in Rust: the list never receives secret values, copying goes Rust -> clipboard,
-// and the page only sees a secret when the user reveals it or opens the edit form. All text is put on the page
-// with textContent (never innerHTML), so an item's contents can't inject script. (Icons come from fixed markup in
-// icons.js.) The look: a 2001 desktop, start-up screen, welcome screen and all.
+// lockDown's page. No password ever becomes a JavaScript string here (JS strings can't be wiped): password boxes
+// send each keystroke to Rust and only know how many characters they hold (secureBox); commands take the box's
+// slot name; a password the user asks to see arrives as pixels for a canvas (secretCanvas); copying goes Rust ->
+// clipboard. All text is put on the page with textContent (never innerHTML), so an item's contents can't inject
+// script. (Icons come from fixed markup in icons.js.) The look: a 2001 desktop, start-up screen, welcome screen and all.
 "use strict";
 const T = window.__TAURI__;
 const invoke = T.core.invoke;
@@ -86,28 +87,102 @@ function ask(text, { title = "lockDown", yes = "Yes", no = "No", kind = "warning
 
 function setTitle(t) { $("winTitle").textContent = t ? `lockDown - ${t}` : "lockDown"; }
 
-// ------------------------------------------------------------------ password strength (rough entropy estimate)
-function strength(pw) {
-  let pool = 0;
-  if (/[a-z]/.test(pw)) pool += 26; if (/[A-Z]/.test(pw)) pool += 26;
-  if (/[0-9]/.test(pw)) pool += 10; if (/[^a-zA-Z0-9]/.test(pw)) pool += 33;
-  let bits = pw.length * Math.log2(pool || 1);
-  if (/(.)\1{2,}/.test(pw) || /^(password|1234|qwerty|letmein)/i.test(pw)) bits *= 0.5;
-  const words = pw.trim().split(/[\s\-_.]+/).filter((w) => w.length >= 3).length;
-  if (words >= 4) bits = Math.max(bits, words * 12.9);   // a passphrase of random words
-  return Math.round(bits);
+// ------------------------------------------------------------------ password boxes: the characters stay in Rust
+let slotSeq = 0;
+/**
+ * Turns an <input type=password> into a box whose characters never reach JavaScript as a string. Every edit is
+ * stopped before the browser applies it and sent to Rust instead (typed character, backspace, clear; paste is read
+ * from the clipboard by Rust); the box then shows as many dots as Rust says there are. Commands take `slot`.
+ */
+function secureBox(input, slot = `box${++slotSeq}`, onChange = null) {
+  let n = 0, pending = 0, queue = Promise.resolve();
+  input.dataset.slot = slot;
+  input.setAttribute("autocomplete", "off"); input.setAttribute("spellcheck", "false");
+  input.value = "";
+  const paint = () => {
+    input.value = "\u2022".repeat(n); // filler: the real characters are in Rust
+    if (document.activeElement === input) input.setSelectionRange(n, n);
+  };
+  // Rust's answer is the truth, but only the answer to the latest edit: earlier ones are already out of date.
+  const show = (st) => {
+    if (pending === 0) { n = st.len; paint(); if (onChange) onChange(st); }
+    return st;
+  };
+  // Each edit is shown at once (so the next keystroke sees the right box, however fast it comes), then sent.
+  const send = (op, text) => {
+    if (op === "clear") n = 0;
+    else if (op === "back") n = Math.max(0, n - 1);
+    else if (op === "insert") n += [...text].filter((c) => c >= " ").length;
+    paint(); pending++;
+    return (queue = queue.then(() => invoke("secure_input", { slot, op, text }))
+      .then((st) => { pending--; return show(st); }, (e) => { pending--; toast(errText(e)); }));
+  };
+  const whole = () => n > 0 && input.selectionStart === 0 && input.selectionEnd === input.value.length;
+  input.addEventListener("beforeinput", (e) => {
+    e.preventDefault();
+    const t = e.inputType;
+    if (t === "insertText" || t === "insertReplacementText") { if (whole()) send("clear"); if (e.data) send("insert", e.data); }
+    else if (t === "deleteContentBackward") send(whole() ? "clear" : "back");
+    else if (t === "deleteWordBackward" || t === "deleteSoftLineBackward" || t === "deleteHardLineBackward") send("clear");
+    else if (t.startsWith("delete") && whole()) send("clear");
+    else if (t === "insertFromPaste") { if (whole()) send("clear"); send("paste"); }
+    // Anything else (drops, undo, IME composition) is ignored.
+  });
+  input.addEventListener("keydown", (e) => {
+    const k = e.key.toLowerCase();
+    // Paste is done by Rust, so the page never reads the clipboard; copy, cut, undo would only see dots anyway.
+    if (((e.ctrlKey || e.metaKey) && k === "v") || (e.shiftKey && k === "insert")) { e.preventDefault(); if (whole()) send("clear"); send("paste"); }
+    else if ((e.ctrlKey || e.metaKey) && "xczy".includes(k)) e.preventDefault();
+  });
+  for (const ev of ["contextmenu", "drop", "dragover"]) input.addEventListener(ev, (e) => e.preventDefault());
+  const toEnd = () => { if (!whole()) input.setSelectionRange(n, n); };
+  input.addEventListener("mouseup", toEnd); input.addEventListener("keyup", toEnd);
+  input.addEventListener("focus", () => setTimeout(toEnd));
+  return {
+    slot, input,
+    get len() { return n; },
+    clear: () => send("clear"),
+    /** Shows a state Rust returned after changing the slot itself (the password generator). */
+    set: (st) => { n = st.len; paint(); if (onChange) onChange(st); return st; },
+    /** Resolves once every keystroke so far has reached Rust. */
+    settled: () => queue,
+  };
 }
-function showStrength(pw) {
-  const b = strength(pw), box = $("strength");
+const clearSlot = (slot) => invoke("secure_input", { slot, op: "clear" }).catch(() => {});
+
+/**
+ * A secret drawn by Rust (pixels, never text) on a canvas, in the text colour of `like`. `source` is
+ * {id, field} for a saved item's field or {slot} for a password box.
+ */
+async function secretCanvas(source, like) {
+  const dpr = window.devicePixelRatio || 1;
+  const b = await invoke("render_secret", { source, px: Math.round(14 * dpr) });
+  const c = h("canvas", { class: "secretImg", width: b.width, height: b.height, role: "img", "aria-label": "Password, shown as a picture" });
+  c.style.width = `${b.width / dpr}px`; c.style.height = `${b.height / dpr}px`;
+  const [r, g, bl] = (getComputedStyle(like || document.body).color.match(/\d+/g) || [0, 0, 0]).map(Number);
+  const ctx = c.getContext("2d"), img = ctx.createImageData(b.width, b.height), a = atob(b.alpha);
+  for (let i = 0; i < a.length; i++) {
+    img.data[i * 4] = r; img.data[i * 4 + 1] = g; img.data[i * 4 + 2] = bl; img.data[i * 4 + 3] = a.charCodeAt(i);
+  }
+  ctx.putImageData(img, 0, 0);
+  return c;
+}
+
+// ------------------------------------------------------------------ password strength (estimated in Rust)
+let lastBits = 0;
+function showStrength(st) {
+  const b = st ? st.bits : 0, box = $("strength");
+  lastBits = b;
   const label = b < 50 ? "Weak, easy to guess" : b < 70 ? "OK" : b < 90 ? "Strong" : "Excellent";
   box.querySelector("progress").value = Math.min(100, b);
-  box.querySelector("span").textContent = pw ? `${label}, about ${b} bits. A 6-word passphrase is best` : "";
+  box.querySelector("span").textContent = st && st.len ? `${label}, about ${b} bits. A 6-word passphrase is best` : "";
 }
 
 // ------------------------------------------------------------------ lock screen
 function lockLabel(text) { $("lockBtnText").textContent = text; $("lockBtn").title = text; }
 function unlockingView(on) {
   $("lockForm").classList.toggle("hidden", on);
+  $("forgot").classList.toggle("hidden", on || mode === "create");
   $("unlocking").classList.toggle("hidden", !on);
 }
 
@@ -115,6 +190,8 @@ function unlockingView(on) {
 // gets its key file and is re-encrypted as Paranoid on this unlock).
 let mode = "create";
 let keyFilePath = null; // where the key file is, for unlocking; only the path ever reaches the page
+const pw1 = secureBox($("pw1"), "lock1", (st) => { if (mode === "create") showStrength(st); });
+const pw2 = secureBox($("pw2"), "lock2");
 
 async function showLock() {
   st = await invoke("status");
@@ -125,6 +202,7 @@ async function showLock() {
   unlockingView(false);
   mode = !st.exists ? "create" : st.version === 1 ? "upgrade" : "unlock";
   const creating = mode === "create";
+  $("forgot").classList.toggle("hidden", creating);
   keyFilePath = st.keyFile || null;
   setTitle(creating ? "New vault" : mode === "upgrade" ? "Upgrade" : "Locked");
   $("pw2Row").classList.toggle("hidden", !creating);
@@ -140,8 +218,8 @@ async function showLock() {
   }[mode];
   lockLabel(creating ? "Create vault" : mode === "upgrade" ? "Upgrade and unlock" : "Unlock");
   showKeyFile();
-  $("pw1").value = $("pw2").value = ""; $("lockErr").textContent = "";
-  showStrength("");
+  pw1.clear(); pw2.clear(); $("lockErr").textContent = "";
+  showStrength(null);
   $("pw1").focus();
 }
 
@@ -172,6 +250,39 @@ $("kfAgain").addEventListener("click", async (e) => {
   if (!keyFilePath) $("lockErr").textContent = "Still not found. Check the USB stick is plugged in, or browse to the file.";
   else $("lockErr").textContent = "";
 });
+// Starting over: with the password forgotten or every key file lost, nothing can open the vault, so the way on is
+// a new one. Rust moves the old vault into "old vaults" (still encrypted) rather than destroying it.
+$("forgot").addEventListener("click", (e) => {
+  e.preventDefault();
+  const word = h("input", { type: "text", class: "resetWord", autocomplete: "off", spellcheck: "false", "aria-label": "Type DELETE to confirm" });
+  const msg = h("p", { class: "resetErr", role: "alert" });
+  const go = h("button", { text: "Delete and start over" });
+  const cancel = h("button", { class: "default", text: "Cancel", onclick: closeModal });
+  const run = async () => {
+    msg.textContent = "";
+    if (word.value.trim() !== "DELETE") { msg.textContent = "Type DELETE in capitals to confirm."; word.focus(); return; }
+    go.disabled = true;
+    try {
+      const folder = await invoke("reset_vault", { confirm: word.value });
+      closeModal();
+      await showLock();
+      toast(`The old vault was moved to ${shortPath(folder)}. If you remember the password or find the key file, it can still be opened.`, 12000);
+    } catch (err) { msg.textContent = errText(err); go.disabled = false; }
+  };
+  go.addEventListener("click", run);
+  word.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); run(); } });
+  modal("Start over",
+    h("div", { class: "ask" }, icon("warning", 32), h("div", {},
+      h("p", { text: "Without both your master password and your key file, nobody can open this vault, not even lockDown. " +
+        "There is no reset and no back door: that is what keeps it safe." }),
+      h("p", { text: "You can set this vault aside and create a new, empty one. Everything in the old vault stays locked away. " +
+        "It is kept, still encrypted, in case you remember the password or find the key file later." }),
+      h("p", { text: "To go ahead, type DELETE below." }),
+      word, msg)),
+    h("div", { class: "buttons" }, go, cancel));
+  word.focus();
+});
+
 // A key file dropped onto the window.
 T.event.listen("tauri://drag-drop", (ev) => {
   const p = ((ev.payload && ev.payload.paths) || [])[0];
@@ -210,21 +321,24 @@ async function saveKeyFileCopy() {
   }
 }
 
-$("pw1").addEventListener("input", () => { if (mode === "create") showStrength($("pw1").value); });
 // Creating: Enter in the first box moves on to the confirm box instead of submitting half a form.
 $("pw1").addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && mode === "create" && !$("pw2").value) { e.preventDefault(); $("pw2").focus(); }
+  if (e.key === "Enter" && mode === "create" && !pw2.len) { e.preventDefault(); $("pw2").focus(); }
 });
 $("lockForm").addEventListener("submit", async (e) => {
   e.preventDefault();
-  const pw = $("pw1").value, btn = $("lockBtn");
+  const btn = $("lockBtn");
+  await pw1.settled(); await pw2.settled();
   $("lockErr").textContent = "";
-  if (!pw) return ($("lockErr").textContent = "Type your master password first.");
+  if (!pw1.len) return ($("lockErr").textContent = "Type your master password first.");
   if (mode === "create") {
-    if (pw.length < 10) return ($("lockErr").textContent = "Use at least 10 characters.");
-    if (!$("pw2").value) { $("pw2").focus(); return ($("lockErr").textContent = "Type the password again in the second box to confirm it."); }
-    if (pw !== $("pw2").value) { $("pw2").select(); return ($("lockErr").textContent = "The two passwords don't match. Type them again."); }
-    if (strength(pw) < 50 && !(await ask("This password is weak and could be guessed. Use it anyway?", { title: "Weak password" }))) return;
+    if (pw1.len < 10) return ($("lockErr").textContent = "Use at least 10 characters.");
+    if (!pw2.len) { $("pw2").focus(); return ($("lockErr").textContent = "Type the password again in the second box to confirm it."); }
+    if (!(await invoke("secure_equal", { a: pw1.slot, b: pw2.slot }))) {
+      pw2.clear(); $("pw2").focus();
+      return ($("lockErr").textContent = "The two passwords don't match. Type the second one again.");
+    }
+    if (lastBits < 50 && !(await ask("This password is weak and could be guessed. Use it anyway?", { title: "Weak password" }))) return;
   }
   if (mode === "unlock" && !keyFilePath) return ($("lockErr").textContent = "Insert the USB stick with your key file, or browse to it.");
   let kfPath = keyFilePath;
@@ -237,8 +351,9 @@ $("lockForm").addEventListener("submit", async (e) => {
   unlockingView(true);
   try {
     const cmd = { create: "create_vault", unlock: "unlock", upgrade: "upgrade_vault" }[mode];
-    const notice = await invoke(cmd, { password: pw, keyFilePath: kfPath });
-    $("pw1").value = $("pw2").value = "";
+    // Rust takes (and empties) the password box; the page never had the password.
+    const notice = await invoke(cmd, { passwordSlot: pw1.slot, keyFilePath: kfPath });
+    pw1.clear(); pw2.clear();
     const fresh = mode !== "unlock";
     await showVault();
     if (notice) toast(notice, 9000);
@@ -246,7 +361,7 @@ $("lockForm").addEventListener("submit", async (e) => {
   } catch (err) {
     unlockingView(false);
     $("lockErr").textContent = errText(err);
-    $("pw1").select();
+    pw1.clear(); $("pw1").focus(); // the attempt used up what was typed: type it again
   } finally { btn.disabled = false; }
 });
 
@@ -312,7 +427,8 @@ function openItem(id) {
     let shown = false;
     const tools = [];
     if (f.secret) tools.push(iconBtn("eye", "Show", async () => {
-      shown = !shown; val.textContent = shown ? await invoke("reveal", { id, field: i }) : "••••••••••";
+      shown = !shown;
+      if (shown) val.replaceChildren(await secretCanvas({ id, field: i }, val)); else val.textContent = "••••••••••";
     }));
     tools.push(iconBtn("copy", "Copy", async () => {
       await invoke("copy_field", { id, field: i }); toast("Copied. The clipboard clears in 30 seconds.");
@@ -347,28 +463,58 @@ async function editItem(id, kindName) {
   const box = h("div");
   // A field's name is fixed once it exists; only a field added with "Add a field" gets a name box, so it can be
   // named before saving.
-  const row = (f, custom = false) => {
-    const multi = MULTILINE.has(f.name);
-    // A saved item's passwords never come to the page: the box starts empty, and left empty it keeps the password.
-    const keep = isSecretName(f.name) && !!it.id && !custom;
-    const val = multi ? h("textarea", { placeholder: f.name }) : h("input", { type: isSecretName(f.name) ? "password" : "text",
-      placeholder: keep ? "Unchanged (type to replace)" : f.name, "aria-label": f.name, spellcheck: "false", autocomplete: "off" });
-    val.value = f.value;
+  // `saved` is the field's index in the saved item, so "show" can draw the saved password when nothing new is typed.
+  const row = (f, custom = false, saved = null) => {
     const name = custom ? h("input", { type: "text", class: "nm", value: f.name, placeholder: "Field name", title: "Field name" })
       : h("div", { class: "nm label", text: f.name });
     const readName = () => (custom ? name.value : f.name).trim();
-    const tools = h("div", { class: "tools" });
-    if (isSecretName(f.name) && !multi) {
-      tools.append(iconBtn("eye", "Show or hide", () => { val.type = val.type === "password" ? "text" : "password"; }));
-      tools.append(iconBtn("dice", "Generate a password", () => genInto(val)));
-    }
-    tools.append(iconBtn("remove", "Remove this field", () => { el.remove(); syncEmail(); }));
-    const el = h("div", { class: "efield" }, name, val, tools);
+    const el = h("div", { class: "efield" });
+    let val, sbox = null, secretRow = false;
+    const build = () => {
+      const nm = readName() || f.name, multi = MULTILINE.has(nm);
+      secretRow = isSecretName(nm) && !multi;
+      const tools = h("div", { class: "tools" });
+      let cell;
+      if (secretRow) {
+        // A saved item's passwords never come to the page: the box starts empty, and left empty it keeps the password.
+        const keep = saved != null && !!it.id;
+        val = h("input", { type: "password", placeholder: keep ? "Unchanged (type to replace)" : nm, "aria-label": nm });
+        sbox = secureBox(val);
+        const peek = h("div", { class: "peek hidden", title: "Click to hide" });
+        const hidePeek = () => { peek.classList.add("hidden"); val.classList.remove("hidden"); peek.replaceChildren(); };
+        const showPeek = async () => {
+          await sbox.settled();
+          const src = sbox.len ? { slot: sbox.slot } : keep ? { id: it.id, field: saved } : null;
+          if (!src) return;
+          peek.replaceChildren(await secretCanvas(src, val));
+          val.classList.add("hidden"); peek.classList.remove("hidden");
+        };
+        peek.addEventListener("click", () => { hidePeek(); val.focus(); });
+        val.addEventListener("focus", hidePeek);
+        cell = h("div", { class: "secretCell" }, val, peek);
+        tools.append(iconBtn("eye", "Show or hide", () => (peek.classList.contains("hidden") ? showPeek() : hidePeek())));
+        tools.append(iconBtn("dice", "Generate a password", () => genInto(sbox, showPeek)));
+      } else {
+        val = multi ? h("textarea", { placeholder: nm }) : h("input", { type: "text", placeholder: nm, "aria-label": nm, spellcheck: "false", autocomplete: "off" });
+        val.value = f.value; cell = val; sbox = null;
+      }
+      tools.append(iconBtn("remove", "Remove this field", () => { if (sbox) sbox.clear(); el.remove(); syncEmail(); }));
+      el.replaceChildren(name, cell, tools);
+    };
+    build();
+    // A field named after it was added: if the name makes it a password field, its box becomes a password box.
+    if (custom) name.addEventListener("change", () => {
+      if ((isSecretName(readName()) && !MULTILINE.has(readName())) === secretRow) return;
+      const had = !secretRow && val.value; f = { ...f, value: "" }; build();
+      if (had) toast("This is a password field now: type the password again.");
+    });
     el.fieldName = readName;
-    el.read = () => ({ name: readName(), value: val.value, secret: isSecretName(readName()) });
+    el.read = () => ({ name: readName(), value: secretRow ? "" : val.value, secret: secretRow });
+    el.secretSlot = () => (sbox && sbox.len ? sbox.slot : null);
+    el.settled = () => (sbox ? sbox.settled() : Promise.resolve());
     return el;
   };
-  for (const f of it.fields) box.append(row(f));
+  it.fields.forEach((f, i) => box.append(row(f, false, i)));
   // Logins: a small + under Username adds an Email field right below it, when there isn't one yet.
   const has = (n) => [...box.children].some((e) => e.fieldName && e.fieldName().toLowerCase() === n);
   const addEmail = h("button", { type: "button", class: "small addEmail", title: "Add an email", "aria-label": "Add an email", text: "+",
@@ -389,27 +535,49 @@ async function editItem(id, kindName) {
       h("div", { class: "actions" },
         h("button", { class: "default", text: "Save", onclick: async () => {
           it.title = title.value.trim() || "(untitled)";
-          it.fields = [...box.children].filter((e) => e.read).map((e) => e.read()).filter((f) => f.name || f.value);
-          const newId = await invoke("save_item", { item: it });
+          const rows = [...box.children].filter((e) => e.read);
+          await Promise.all(rows.map((e) => e.settled()));
+          // Password fields go empty; `secretSlots` says which password box holds each one's new value.
+          const fields = [], secretSlots = {};
+          for (const e of rows) {
+            const f = e.read(), slot = e.secretSlot();
+            if (!f.name && !f.value && !slot) continue;
+            if (slot) secretSlots[fields.length] = slot;
+            fields.push(f);
+          }
+          it.fields = fields;
+          const newId = await invoke("save_item", { item: it, secretSlots });
           await refresh(); openItem(newId); toast("Saved.");
         } }),
-        h("button", { text: "Cancel", onclick: () => (id ? openItem(id) : emptyDetail("Pick an item on the left, or make a new one.")) }))));
+        h("button", { text: "Cancel", onclick: () => {
+          for (const e of box.children) if (e.secretSlot && e.secretSlot()) clearSlot(e.secretSlot());
+          id ? openItem(id) : emptyDetail("Pick an item on the left, or make a new one.");
+        } }))));
   showPane(); title.focus();
 }
 
-function genInto(input) {
+/** The password generator: made in Rust into its own slot, previewed as a picture, then moved into `target`. */
+function genInto(target, onUse) {
+  const slot = `gen${++slotSeq}`;
   const len = h("input", { type: "range", min: "12", max: "64", value: "24", id: "genLen" });
   const sym = h("input", { type: "checkbox", id: "genSym" }); sym.checked = true;
   const out = h("div", { class: "genOut" });
   const lbl = h("label", { for: "genLen" });
-  const roll = async () => { out.textContent = await invoke("generate", { length: +len.value, symbols: sym.checked }); lbl.textContent = `Length: ${len.value} characters`; };
+  const roll = async () => {
+    await invoke("secure_generate", { slot, length: +len.value, symbols: sym.checked });
+    out.replaceChildren(await secretCanvas({ slot }, out));
+    lbl.textContent = `Length: ${len.value} characters`;
+  };
   len.oninput = roll; sym.onchange = roll;
   modal("Generate a password", out,
     h("div", { class: "stack" }, lbl, len, h("div", { class: "field-row" }, sym, h("label", { for: "genSym", text: "Include symbols" }))),
     h("div", { class: "buttons" },
       h("button", { text: "New one", onclick: roll }),
-      h("button", { class: "default", text: "Use it", onclick: () => { input.value = out.textContent; input.type = "text"; closeModal(); } }),
+      h("button", { class: "default", text: "Use it", onclick: async () => {
+        target.set(await invoke("secure_move", { from: slot, to: target.slot })); closeModal(); if (onUse) onUse();
+      } }),
       h("button", { text: "Cancel", onclick: closeModal })));
+  modal.onClose = () => clearSlot(slot);
   roll();
 }
 
@@ -420,16 +588,20 @@ $("newBtn").addEventListener("click", () => modal("New item",
 for (const a of document.querySelectorAll("[data-new]")) a.addEventListener("click", (e) => { e.preventDefault(); editItem(null, a.dataset.new); });
 
 // ------------------------------------------------------------------ settings: export, import, password
+/** Asks for a password in a dialog. Resolves to the slot holding it (in Rust), or null if cancelled. */
 function askPassword(titleText, hint, twice) {
   return new Promise((resolve) => {
-    const a = h("input", { type: "password", id: "askA", autocomplete: "off" });
-    const b = h("input", { type: "password", id: "askB", autocomplete: "off" });
+    const a = h("input", { type: "password", id: "askA" });
+    const b = h("input", { type: "password", id: "askB" });
+    const A = secureBox(a), B = secureBox(b);
     const e = h("p", { class: "err" });
     let done = false;
-    const go = () => {
-      if (twice && a.value.length < 10) return (e.textContent = "Use at least 10 characters.");
-      if (twice && a.value !== b.value) return (e.textContent = "The passwords don't match.");
-      done = true; closeModal(); resolve(a.value);
+    const go = async () => {
+      await A.settled(); await B.settled();
+      if (!A.len) return (e.textContent = "Type the password first.");
+      if (twice && A.len < 10) return (e.textContent = "Use at least 10 characters.");
+      if (twice && !(await invoke("secure_equal", { a: A.slot, b: B.slot }))) { B.clear(); b.focus(); return (e.textContent = "The passwords don't match."); }
+      done = true; B.clear(); closeModal(); resolve(A.slot);
     };
     modal(titleText, hint ? h("p", { text: hint }) : null,
       h("form", { class: "stack", onsubmit: (ev) => { ev.preventDefault(); go(); } },
@@ -437,7 +609,7 @@ function askPassword(titleText, hint, twice) {
         twice ? h("label", { for: "askB", text: "Type it again" }) : null, twice ? b : null, e,
         h("div", { class: "buttons" }, h("button", { class: "default", type: "submit", text: "OK" }),
           h("button", { type: "button", text: "Cancel", onclick: () => closeModal() }))));
-    modal.onClose = () => { if (!done) resolve(null); };
+    modal.onClose = () => { if (!done) { A.clear(); B.clear(); resolve(null); } };
     a.focus();
   });
 }
@@ -448,10 +620,10 @@ async function doExport() {
   if (!pw) return;
   const name = `lockdown-${new Date().toISOString().slice(0, 10)}.lockdown`;
   const path = await T.dialog.save({ defaultPath: name, filters: st.mobile ? undefined : [{ name: "lockDown export", extensions: ["lockdown"] }] });
-  if (!path) return;
+  if (!path) return clearSlot(pw);
   toast("Encrypting…", 10000);
   try {
-    const b64 = await invoke("export_vault", { password: pw });
+    const b64 = await invoke("export_vault", { passwordSlot: pw });
     await T.fs.writeFile(path, Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)));
     toast("Exported. Import it with lockDown on your other device.", 4000);
   } catch (e) { toast("Export failed: " + e, 5000); }
@@ -466,7 +638,7 @@ async function doImport() {
   try {
     const bytes = await T.fs.readFile(path);
     let bin = ""; for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
-    const r = await invoke("import_vault", { data: btoa(bin), password: pw });
+    const r = await invoke("import_vault", { data: btoa(bin), passwordSlot: pw });
     await refresh();
     toast(`Imported: ${r.added} new, ${r.updated} updated, ${r.deleted} deleted, ${r.unchanged} already up to date.`, 5000);
   } catch (e) { toast("Import failed: " + e, 5000); }
@@ -474,9 +646,10 @@ async function doImport() {
 
 async function doChangePassword() {
   const cur = await askPassword("Current master password", "", false); if (cur == null) return;
-  const nw = await askPassword("New master password", "It can't be recovered if forgotten. A 6-word passphrase is best.", true); if (!nw) return;
+  const nw = await askPassword("New master password", "It can't be recovered if forgotten. A 6-word passphrase is best.", true);
+  if (!nw) return clearSlot(cur);
   toast("Re-encrypting…", 10000);
-  try { await invoke("change_password", { current: cur, new: nw }); toast("Master password changed"); }
+  try { await invoke("change_password", { currentSlot: cur, newSlot: nw }); toast("Master password changed"); }
   catch (e) { toast(String(e), 5000); }
 }
 
@@ -485,6 +658,23 @@ $("tpImport").addEventListener("click", (e) => { e.preventDefault(); doImport();
 $("tpPassword").addEventListener("click", (e) => { e.preventDefault(); doChangePassword(); });
 $("tpLock").addEventListener("click", (e) => { e.preventDefault(); lockNow(); });
 $("tpKeyCopy").addEventListener("click", (e) => { e.preventDefault(); saveKeyFileCopy(); });
+// Screenshot protection (on unless allowed here): screenshots, recording and screen sharing see a black window.
+let allowShots = false;
+function showShots() {
+  $("tpShotsText").textContent = allowShots ? "Block screenshots" : "Allow screenshots";
+  $("tpShots").title = allowShots
+    ? "Screenshots and screen sharing can see lockDown now. Click to hide it from them again."
+    : "lockDown is hidden from screenshots, screen recording and screen sharing (they see a black window).";
+}
+invoke("get_settings").then((s) => { allowShots = s.allowScreenshots; showShots(); });
+$("tpShots").addEventListener("click", async (e) => {
+  e.preventDefault();
+  const allow = !allowShots;
+  if (allow && !(await ask("Let screenshots, screen recording and screen sharing see lockDown? A password you show could then be captured. You can block them again here.",
+    { title: "Allow screenshots", yes: "Allow", no: "Cancel" }))) return;
+  try { await invoke("set_allow_screenshots", { allow }); allowShots = allow; showShots(); toast(allow ? "Screenshots can see lockDown." : "lockDown is hidden from screenshots again."); }
+  catch (err) { toast(errText(err)); }
+});
 $("settingsBtn").addEventListener("click", () => modal("Tools",
   h("div", { class: "menu" },
     h("button", { onclick: () => { closeModal(); doExport(); } }, icon("export", 32), "Export to a file, for another device"),

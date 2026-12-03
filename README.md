@@ -3,35 +3,49 @@
 A password, notes and identity vault for Windows and Android, and a test bed for research into stronger
 vault security. **Experimental: not audited, don't trust it with anything you can't afford to lose yet.**
 
-## What works today (v0.2, desktop)
+## What works today (v0.3, desktop)
 
 - **Paranoid, always on** ([PARANOID.md](PARANOID.md)): master password **and a key file**. The password goes
   through **Argon2id** (1 GiB) and **scrypt** (512 MiB), both mixed with the key file; every key is derived twice,
   from SHA-2 and from SHA-3. Everything is sealed in four layers of unrelated design, each under its own key:
   **AES-256-GCM-SIV** (from AWS-LC, a separate C library), **XChaCha20-Poly1305**, **Serpent-256** and
-  **Threefish-1024**, plus a key commitment and an **HMAC-SHA3-512** over the whole file. Unlocking takes about
-  2.3 s on purpose.
+  **Threefish-1024**, plus a key commitment and an **HMAC-SHA3-512** over the whole file. Integrity holds if the MAC
+  or either AEAD holds (PARANOID.md 8.2). Unlocking takes about 2.3 s on purpose.
 - **The key file** is made when the vault is created and must be saved away from the vault (a USB stick is ideal).
   The desktop remembers where it is (path and a one-way fingerprint, never the key) and looks for it on other
   drives if it moved. A second copy can be saved any time. Lose every copy and the vault can't be opened.
 - Logins, notes and identities; titles, usernames, URLs and sizes are encrypted too (body padded to size buckets).
 - **Encrypted export/import** between devices: an export is sealed like the vault, with its own password and the
   same key file; importing merges (newest edit wins, deletions carry over). Old v0.1 exports still import.
-- **Upgrading from v0.1:** an old vault opens with its password once, gets a key file, and is re-encrypted; its
-  backup is replaced so no copy that opens without the key file is left.
-- Secrets aren't sent to the page until revealed, and the key file's contents never reach the page at all.
-  Copying goes straight from Rust to the clipboard, which is cleared after 30 s. Auto-lock after 5 min idle or
-  1 min in the background.
+- **Upgrading:** a v0.1 vault opens with its password once, gets a key file, and is re-encrypted; its backup is
+  replaced so no copy that opens without the key file is left. A v0.2 vault is re-saved in the v0.3 format on unlock.
+- **No password ever reaches the page as text.** Password boxes send each keystroke to Rust and only know how many
+  characters they hold; paste is read by Rust; a password you ask to see is drawn by Windows (GDI) and shown as a
+  picture. The edit form never receives a saved password (left empty, it keeps it). The key file's contents never
+  reach the page either. A memory scan in the end-to-end test checks every process of the app for the test
+  passwords after a whole session.
+- **Passwords and keys are encrypted in memory while unlocked** (Windows `CryptProtectMemory`, key held by the OS)
+  and decrypted one at a time, only while used.
+- **Copying** goes straight from Rust to the clipboard, marked so Windows keeps it out of clipboard history and
+  cloud sync, and is cleared after 30 s. Auto-lock after 5 min idle or 1 min in the background.
+- **Other programs can't read lockDown's memory or inject code into it** (they can only see it running and end it),
+  DLLs aren't loaded from the current folder, and the window is **hidden from screenshots and screen sharing**
+  (Tools > "Allow screenshots" to turn that off). An administrator can still get past the first.
+- **Forgot the password or lost the key file?** "Start over" on the lock screen moves the old vault into
+  `old vaults/` (still encrypted) and lets you create a new one.
 - No network code. Everything stays on the device.
 - Refuses an older copy of the vault file put back in place of the current one: a save counter sealed in the vault
   is checked against records in three places (next to the vault, in a second folder on the PC, and next to the key
   file, usually on the USB stick), so putting back the whole vault folder is caught too.
 
 Tests: `run.bat test`, or separately `cargo test --release -p lockdown-core` (official test vectors for every layer,
-layer-ablation tests, wrong keys and key files, every flipped byte, rewritten headers, the v0.1 upgrade),
-`cargo test --release -p lockdown` (key file handling) and `python tests/e2e_desktop.py` (drives the real window).
+layer-ablation tests, the forgery format 3 closes, wrong keys and key files, every flipped byte, rewritten headers,
+the v0.1 and v0.2 upgrades, sealed secrets in memory), `cargo test --release -p lockdown` (key file handling,
+rollback records, password boxes, drawing a password) and `python tests/e2e_desktop.py` (drives the real window
+and ends with the memory scan).
 
-**The Android app is still v0.1** (password only): it can't open v0.2 vaults or exports until it gets Paranoid too.
+**The Android app is still v0.1** (password only): it can't open v0.2 or v0.3 vaults or exports until it gets
+Paranoid too. Work on it waits until the desktop app is a solid base.
 
 ## Look
 
@@ -43,11 +57,14 @@ license); the icons are drawn for lockDown. The redesign followed the checks in
 
 ## Known weaknesses (being worked on, see [RESEARCH.md](RESEARCH.md))
 
-- **Secrets pass through the webview's JavaScript** when typed, revealed or edited. JS strings can't be wiped,
-  so they can stay in memory until garbage collection, or longer. Wiping (zeroize) only covers the Rust side.
-- **Passwords and keys are encrypted in memory while unlocked** (Windows `CryptProtectMemory`, key held by the OS)
-  and decrypted one at a time when used, but titles, usernames and notes stay readable in memory, and the JSON
-  parser's scratch buffers aren't wiped when the vault is opened or saved.
+- **Single keystrokes still pass through the page** one at a time (the browser engine delivers them), and a shown
+  password is in the page as pixels while it's shown. Pasting leaves a copy of what was pasted in Windows'
+  clipboard buffer in the app's memory until the clipboard changes.
+- **Titles, usernames, notes and other non-password fields** are plain in memory (and in the page) while unlocked;
+  only passwords and keys are sealed.
+- **Copying relies on undocumented behaviour** to wipe the app's own clipboard buffer (Windows keeps its own copy;
+  `clipboard_keeps_its_own_copy`, an opt-in test, re-checks it). The clipboard itself is readable by any app for
+  the 30 s it holds the password.
 - **No keylogger defense**: the master password is typed on a normal keyboard.
 - **Rollback protection is files, not hardware**: someone who can put back or delete all three save records
   (including the one on the USB stick) gets an old copy past it; with no record at all, the app only warns.

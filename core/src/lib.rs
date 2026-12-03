@@ -610,13 +610,28 @@ fn parse(b: &[u8]) -> Result<Parsed<'_>, Error> {
 
 /// JSON of the items, prefixed with its length and zero-padded to a size bucket: powers of two from 4 KiB to
 /// 1 MiB, then whole MiB. The plaintext buffer is wiped after sealing.
+///
+/// The JSON is measured first and then written once, straight into a buffer of its final size: a growing buffer
+/// would leave unwiped copies of the passwords behind every time it moved.
 pub(crate) fn pad(data: &VaultData) -> Zeroizing<Vec<u8>> {
-    let json = Zeroizing::new(serde_json::to_vec(data).expect("items JSON"));
-    let need = json.len() + 8;
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0 += b.len();
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, data).expect("items JSON");
+    let need = count.0 + 8;
     let size = if need <= 1 << 20 { need.next_power_of_two().max(4096) } else { need.div_ceil(1 << 20) << 20 };
     let mut out = Zeroizing::new(Vec::with_capacity(size));
-    out.extend_from_slice(&(json.len() as u64).to_le_bytes());
-    out.extend_from_slice(&json);
+    out.extend_from_slice(&(count.0 as u64).to_le_bytes());
+    serde_json::to_writer(&mut *out, data).expect("items JSON");
+    debug_assert_eq!(out.capacity(), size, "the buffer moved");
     out.resize(size, 0);
     out
 }

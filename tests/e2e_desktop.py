@@ -10,7 +10,7 @@ DATA = os.path.join(SCR, "ldtest")
 USB = os.path.join(SCR, "usb")
 EXE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "target", "debug", "lockdown.exe")
 shutil.rmtree(DATA, ignore_errors=True); os.makedirs(DATA); os.makedirs(USB)
-env = dict(os.environ, LOCKDOWN_TEST_DIR=DATA, LOCKDOWN_TEST_KEYDIR=USB, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=9333")
+env = dict(os.environ, LOCKDOWN_TEST_READABLE="1", LOCKDOWN_TEST_DIR=DATA, LOCKDOWN_TEST_KEYDIR=USB, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=9333")
 proc = subprocess.Popen([EXE], env=env)
 print("pid", proc.pid)
 MASTER = "example test passphrase not a real one"
@@ -19,6 +19,95 @@ ok = True
 def check(cond, msg):
     global ok
     print(("PASS " if cond else "FAIL ") + msg); ok &= bool(cond)
+
+def type_secret(page, sel, text):
+    """Types into a password box key by key, as a person does (password boxes take keystrokes, not a value)."""
+    page.click(sel); page.keyboard.press("Control+a"); page.keyboard.press("Backspace"); page.keyboard.type(text)
+    # Each keystroke makes a round trip to Rust; wait until the box shows them all.
+    page.wait_for_function("(a) => document.querySelector(a[0]).value.length === a[1]", arg=[sel, len(text)])
+
+def clipboard():
+    return subprocess.run(["powershell", "-NoProfile", "-Command", "Get-Clipboard"], capture_output=True, text=True).stdout.strip()
+
+# ---------------------------------------------------------------------------------------------- memory scan
+import ctypes, ctypes.wintypes as wt
+class MBI(ctypes.Structure):
+    _fields_ = [("BaseAddress", ctypes.c_void_p), ("AllocationBase", ctypes.c_void_p), ("AllocationProtect", wt.DWORD),
+                ("PartitionId", wt.WORD), ("RegionSize", ctypes.c_size_t), ("State", wt.DWORD), ("Protect", wt.DWORD), ("Type", wt.DWORD)]
+K32 = ctypes.WinDLL("kernel32", use_last_error=True)
+K32.OpenProcess.restype = wt.HANDLE
+K32.VirtualQueryEx.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.POINTER(MBI), ctypes.c_size_t]; K32.VirtualQueryEx.restype = ctypes.c_size_t
+K32.ReadProcessMemory.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+
+def process_tree(root):
+    out = subprocess.run(["powershell", "-NoProfile", "-Command",
+                          "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) $($_.Name)\" }"],
+                         capture_output=True, text=True).stdout
+    kids, names = {}, {}
+    for line in out.splitlines():
+        parts = line.split(" ", 2)
+        if len(parts) == 3:
+            kids.setdefault(int(parts[1]), []).append(int(parts[0])); names[int(parts[0])] = parts[2]
+    found, todo = [], [root]
+    while todo:
+        pid = todo.pop(); found.append((pid, names.get(pid, "?"))); todo += kids.get(pid, [])
+    return found
+
+U32 = ctypes.WinDLL("user32", use_last_error=True)
+WNDENUM = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+def window_affinity(pid):
+    """The display affinity of the app's windows (0x11: hidden from capture)."""
+    found = []
+    def cb(hwnd, _):
+        p = wt.DWORD(); U32.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
+        cls = ctypes.create_unicode_buffer(64); U32.GetClassNameW(hwnd, cls, 64)
+        # Only the app's window: Tauri's own 16x16 event window draws nothing.
+        if p.value == pid and U32.IsWindowVisible(hwnd) and cls.value == "Tauri Window":
+            a = wt.DWORD(); U32.GetWindowDisplayAffinity(hwnd, ctypes.byref(a)); found.append(a.value)
+        return True
+    U32.EnumWindows(WNDENUM(cb), 0)
+    return found
+
+def kill_tree(pid):
+    """Ends the app and its WebView2 processes. taskkill is refused by the hardened app (it asks for more than
+    PROCESS_TERMINATE), so the app is ended with terminate-only access, like Task Manager's End task."""
+    tree = process_tree(pid)
+    for p, _ in tree:
+        h = K32.OpenProcess(0x0001, False, p)
+        if h: K32.TerminateProcess(h, 1); K32.CloseHandle(h)
+
+def can_open(pid, rights):
+    h = K32.OpenProcess(rights, False, pid)
+    if h: K32.CloseHandle(h)
+    return bool(h)
+
+def scan_memory(pid, needles):
+    """How many times each needle (UTF-8 and UTF-16) appears in a process's committed, readable memory."""
+    h = K32.OpenProcess(0x0410, False, pid)  # QUERY_INFORMATION | VM_READ
+    counts = {n: 0 for n in needles}
+    if not h: return None
+    variants = {n: [n.encode(), n.encode("utf-16-le")] for n in needles}
+    addr = 0
+    while addr < 0x7FFFFFFF0000:
+        mbi = MBI()
+        if not K32.VirtualQueryEx(h, addr, ctypes.byref(mbi), ctypes.sizeof(mbi)): break
+        base, size = mbi.BaseAddress or 0, mbi.RegionSize
+        if mbi.State == 0x1000 and not (mbi.Protect & 0x101) and size < (1 << 30):
+            buf = ctypes.create_string_buffer(size); n = ctypes.c_size_t()
+            if K32.ReadProcessMemory(h, base, buf, size, ctypes.byref(n)):
+                data = buf.raw[:n.value]
+                for k, vs in variants.items():
+                    for v in vs:
+                        i = data.find(v)
+                        while i >= 0:
+                            counts[k] += 1
+                            if os.environ.get("LOCKDOWN_SCAN_DEBUG"):
+                                print("      hit", "utf-16" if len(v) > len(k) else "utf-8", hex(base + i), data[max(0, i - 48):i + len(v) + 48])
+                            i = data.find(v, i + 1)
+        addr = base + size
+    K32.CloseHandle(h)
+    return counts
 
 try:
     with sync_playwright() as p:
@@ -31,13 +120,14 @@ try:
         # Creating asks for the master password twice
         check(page.is_visible("#pw2"), "creating shows a second box to confirm the master password")
         check(page.evaluate("document.getElementById('lockBtn').parentElement.id") == "pw2Line", "the go arrow sits beside the confirm box")
-        page.fill("#pw1", MASTER); page.press("#pw1", "Enter")
+        type_secret(page, "#pw1", MASTER); page.press("#pw1", "Enter")
+        check(page.evaluate("document.getElementById('pw1').value") == "\u2022" * len(MASTER), "the password box only holds dots, one per character")
         check(page.evaluate("document.activeElement.id") == "pw2", "Enter in the first box moves to the confirm box")
         page.click("#lockBtn"); page.wait_for_selector("#lockErr:has-text('second box to confirm')")
         check(True, "submitting without the confirmation is refused")
-        page.fill("#pw2", MASTER + "x"); page.click("#lockBtn"); page.wait_for_selector("#lockErr:has-text(\"don't match\")")
+        type_secret(page, "#pw2", MASTER + "x"); page.click("#lockBtn"); page.wait_for_selector("#lockErr:has-text(\"don't match\")")
         check(True, "a confirmation that doesn't match is refused")
-        page.fill("#pw1", MASTER); page.fill("#pw2", MASTER)
+        type_secret(page, "#pw2", MASTER)
         page.click("#lockBtn")
         # The key-file step: explained first, then saved (to the stand-in USB folder in tests)
         page.wait_for_selector("#modalTitle:has-text('Your key file')")
@@ -61,7 +151,7 @@ try:
         page.click("#newBtn"); page.click("#modalBody button:has-text('Login')")
         page.fill(".edit input[placeholder=Title]", "Example Bank")
         page.fill(".efield input[placeholder=Username]", "sam@example.com")
-        page.fill(".efield input[placeholder=Password]", SECRET)
+        type_secret(page, ".efield input[placeholder=Password]", SECRET)
         page.fill(".efield input[placeholder=Website]", "https://bank.example")
         check(page.locator(".efield input.nm").count() == 0, "field names are fixed labels, not editable")
         page.click(".edit .addEmail")
@@ -97,22 +187,49 @@ try:
         page.click(".list li:has-text('Example Bank')")
         page.wait_for_selector(".detail .field:has-text('Password')")
         page.click(".detail .field:has-text('Password') button[title=Show]")
-        page.wait_for_selector(f".detail .val:has-text('{SECRET}')")
-        check(True, "reveal shows the password")
+        page.wait_for_selector(".detail .field:has-text('Password') .val canvas")
+        check(SECRET not in page.inner_text("body") and SECRET not in page.content(), "Show draws the password as a picture, not text")
         page.click(".detail .field:has-text('Password') button[title=Copy]")
         time.sleep(0.5)
-        clip = subprocess.run(["powershell", "-NoProfile", "-Command", "Get-Clipboard"], capture_output=True, text=True).stdout.strip()
-        check(clip == SECRET, "copy puts the password on the clipboard")
+        check(clipboard() == SECRET, "copy puts the password on the clipboard")
+        fmts = subprocess.run(["powershell", "-NoProfile", "-Command", "Add-Type -AssemblyName System.Windows.Forms; [Windows.Forms.Clipboard]::GetDataObject().GetFormats() -join ','"],
+                              capture_output=True, text=True).stdout
+        check("CanIncludeInClipboardHistory" in fmts and "CanUploadToCloudClipboard" in fmts, "a copied password is kept out of clipboard history and cloud sync")
+        try:
+            page.evaluate("window.__TAURI__.core.invoke('reveal', {id: 'x', field: 1})"); check(False, "no command hands a password to the page")
+        except Exception as e: check("not found" in str(e).lower() or "unknown" in str(e).lower(), "no command hands a password to the page as text")
         # Editing: the form never receives the password, and saving without typing one keeps it
         page.click(".detail button:has-text('Edit')")
         page.wait_for_selector(".efield input[placeholder^='Unchanged']")
         got = page.evaluate("window.__TAURI__.core.invoke('list_items').then(l => window.__TAURI__.core.invoke('get_item', {id: l.find(i => i.title === 'Example Bank').id}))")
         check(SECRET not in str(got), "the edit form's data doesn't carry the password")
+        # Paste goes through Rust: the page never reads the clipboard
+        subprocess.run(["powershell", "-NoProfile", "-Command", "Set-Clipboard -Value 'pasted-pw-123'"])
+        page.click(".efield input[placeholder^='Unchanged']"); page.keyboard.press("Control+v"); time.sleep(0.3)
+        check(page.evaluate("document.querySelector(\".efield input[placeholder^='Unchanged']\").value") == "\u2022" * 13,
+              "pasting into a password box fills it from Rust (13 dots)")
+        page.keyboard.press("Control+a"); page.keyboard.press("Backspace"); time.sleep(0.2)
         page.click(".edit button:has-text('Save')")
         page.wait_for_selector(".detail .field:has-text('Password')")
-        page.click(".detail .field:has-text('Password') button[title=Show]")
-        page.wait_for_selector(f".detail .val:has-text('{SECRET}')")
-        check(True, "saving the form without typing a password keeps it")
+        page.click(".detail .field:has-text('Password') button[title=Copy]"); time.sleep(0.5)
+        check(clipboard() == SECRET, "saving the form without typing a password keeps it")
+        # The generator fills a password box without the page seeing the password
+        page.click(".detail button:has-text('Edit')")
+        page.click(".efield button[title='Generate a password']")
+        page.wait_for_selector(".genOut canvas")
+        page.click("#modalBody button:has-text('Use it')")
+        page.wait_for_selector(".efield .peek canvas")
+        check(True, "a generated password is previewed as a picture and put in the box")
+        page.click(".edit button:has-text('Save')"); page.wait_for_selector(".detail .field:has-text('Password')")
+        page.click(".detail .field:has-text('Password') button[title=Copy]"); time.sleep(0.5)
+        gen = clipboard()
+        check(len(gen) == 24 and gen != SECRET, "the generated password replaced the old one")
+        # Put the original back for the rest of the test
+        page.click(".detail button:has-text('Edit')")
+        type_secret(page, ".efield input[placeholder^='Unchanged']", SECRET)
+        page.click(".edit button:has-text('Save')"); page.wait_for_selector(".detail .field:has-text('Password')")
+        page.click(".detail .field:has-text('Password') button[title=Copy]"); time.sleep(0.5)
+        check(clipboard() == SECRET, "a typed password replaces the saved one")
         page.screenshot(path=os.path.join(SCR, "ld_2_item.png"))
 
         # The file on disk shows nothing
@@ -134,11 +251,15 @@ try:
             except Exception as e: check(msg in str(e), f"a key file copy is refused when {msg}")
 
         # Export / import round trip through the commands (the native file dialog can't be driven here)
-        b64 = page.evaluate("window.__TAURI__.core.invoke('export_vault', {password: 'transfer password 1'})")
-        r = page.evaluate("(d) => window.__TAURI__.core.invoke('import_vault', {data: d, password: 'transfer password 1'})", b64)
+        fill_slot = "(a) => window.__TAURI__.core.invoke('secure_input', {slot: a[0], op: 'insert', text: a[1]})"
+        page.evaluate(fill_slot, ["t1", "transfer password 1"])
+        b64 = page.evaluate("window.__TAURI__.core.invoke('export_vault', {passwordSlot: 't1'})")
+        page.evaluate(fill_slot, ["t2", "transfer password 1"])
+        r = page.evaluate("(d) => window.__TAURI__.core.invoke('import_vault', {data: d, passwordSlot: 't2'})", b64)
         check(r == {"added": 0, "updated": 0, "deleted": 0, "unchanged": 3}, f"re-import of own export changes nothing: {r}")
         try:
-            page.evaluate("(d) => window.__TAURI__.core.invoke('import_vault', {data: d, password: 'nope'})", b64); check(False, "wrong export password rejected")
+            page.evaluate(fill_slot, ["t3", "nope"])
+            page.evaluate("(d) => window.__TAURI__.core.invoke('import_vault', {data: d, passwordSlot: 't3'})", b64); check(False, "wrong export password rejected")
         except Exception as e: check("wrong password" in str(e), "wrong export password rejected")
 
         # Lock, wrong password, right password
@@ -149,27 +270,27 @@ try:
         try:
             page.evaluate("window.__TAURI__.core.invoke('list_items')"); check(False, "commands refuse while locked")
         except Exception as e: check("locked" in str(e), "commands refuse while locked")
-        page.fill("#pw1", "wrong password here"); page.click("#lockBtn")
+        type_secret(page, "#pw1", "wrong password here"); page.click("#lockBtn")
         page.wait_for_selector("#lockErr:has-text('wrong password')", timeout=30000)
         check(True, "wrong master password rejected")
         # Right password, wrong key file
         other = os.path.join(USB, "other.ldkey")
         open(other, "wb").write(b"lockDown key file\n" + os.urandom(32))
         page.evaluate("(p) => { keyFilePath = p; showKeyFile(); }", other)
-        page.fill("#pw1", MASTER); page.click("#lockBtn")
+        type_secret(page, "#pw1", MASTER); page.click("#lockBtn")
         page.wait_for_selector("#lockErr:has-text('wrong password or key file')", timeout=30000)
         check(True, "the right password with a different key file is refused")
         # Key file missing (USB stick unplugged): asked for, then found again with "Look again"
         page.evaluate("showLock()"); page.wait_for_selector("#kfRow:not(.hidden)")
         os.rename(KEYFILE, KEYFILE + ".away")
         page.evaluate("showLock()"); page.wait_for_selector("#kfRow.missing")
-        page.fill("#pw1", MASTER); page.click("#lockBtn")
+        type_secret(page, "#pw1", MASTER); page.click("#lockBtn")
         page.wait_for_selector("#lockErr:has-text('Insert the USB stick')")
         check(True, "without the key file, unlocking asks for it")
         os.rename(KEYFILE + ".away", KEYFILE)
         page.click("#kfAgain"); page.wait_for_selector("#kfRow:not(.missing)")
         check(page.get_attribute("#kfText", "title") == KEYFILE, "Look again finds the key file once it's back")
-        page.fill("#pw1", MASTER); t = time.time(); page.click("#lockBtn")
+        type_secret(page, "#pw1", MASTER); t = time.time(); page.click("#lockBtn")
         page.wait_for_selector(".list li:has-text('Example Bank')", timeout=30000)
         print(f"unlock took {time.time()-t:.1f}s")
         check(True, "right master password and key file unlock with items intact")
@@ -183,18 +304,61 @@ try:
         # Rollback: put back the older vault file read above (before the delete) and try to unlock it
         page.click("#lockNow"); page.wait_for_selector("#lockBtn:has-text('Unlock')")
         open(os.path.join(DATA, "vault.lockdown"), "wb").write(raw)
-        page.fill("#pw1", MASTER); page.click("#lockBtn")
+        type_secret(page, "#pw1", MASTER); page.click("#lockBtn")
         page.wait_for_selector("#lockErr:has-text('older than the one last opened')", timeout=30000)
         check(True, "an old copy of the vault file is refused on unlock")
         # The whole vault folder put back (old vault and its old vault.seen): the other records still catch it
         open(os.path.join(DATA, "vault.seen"), "wb").write(raw_seen)
         page.evaluate("showLock()"); page.wait_for_selector("#kfRow:not(.hidden)")
-        page.fill("#pw1", MASTER); page.click("#lockBtn")
+        type_secret(page, "#pw1", MASTER); page.click("#lockBtn")
         page.wait_for_selector("#lockErr:has-text('older than the one last opened')", timeout=30000)
         check(True, "putting back the whole vault folder is refused too")
+
+        # Memory: after a whole session (create, typing, Show, copy, edit, unlock, lock), search every process of
+        # the app for the master password and the item password, in UTF-8 and UTF-16.
+        time.sleep(1)
+        for pid, name in process_tree(proc.pid):
+            c = scan_memory(pid, [MASTER, SECRET])
+            if c is None:
+                check(pid != proc.pid, "the memory scan can read the app (LOCKDOWN_TEST_READABLE)")
+                continue
+            label = "the app (Rust)" if pid == proc.pid else f"the page's {name} ({pid})"
+            print(f"     memory of {label}: master password x{c[MASTER]}, item password x{c[SECRET]}")
+            check(c[MASTER] == 0 and c[SECRET] == 0, f"no password in the memory of {label}")
         page.screenshot(path=os.path.join(SCR, "ld_3_list.png"))
+
+        # Screenshot protection: on by default; allowing screenshots takes it off and is remembered
+        check(window_affinity(proc.pid) == [0x11], "the window is hidden from screenshots by default")
+        page.evaluate("window.__TAURI__.core.invoke('set_allow_screenshots', {allow: true})")
+        check(window_affinity(proc.pid) == [0] and '"allowScreenshots":true' in open(os.path.join(DATA, "settings.json")).read(),
+              "allowing screenshots shows the window to them, and is saved")
+        page.evaluate("window.__TAURI__.core.invoke('set_allow_screenshots', {allow: false})")
+        check(window_affinity(proc.pid) == [0x11], "blocking screenshots again hides it")
+
+        # Starting over (password forgotten or key file lost): the old vault is set aside, a new one can be made
+        old = open(os.path.join(DATA, "vault.lockdown"), "rb").read()
+        page.click("#forgot"); page.wait_for_selector("#modalTitle:has-text('Start over')")
+        page.fill(".resetWord", "delete"); page.click("#modalBody button:has-text('Delete and start over')")
+        page.wait_for_selector(".resetErr:has-text('DELETE')")
+        check(os.path.exists(os.path.join(DATA, "vault.lockdown")), "starting over needs DELETE typed exactly")
+        page.fill(".resetWord", "DELETE"); page.click("#modalBody button:has-text('Delete and start over')")
+        page.wait_for_selector("#lockBtn:has-text('Create vault')")
+        aside = os.path.join(DATA, "old vaults")
+        kept = [f for f in os.listdir(aside) if f.endswith(".lockdown")]
+        check(not os.path.exists(os.path.join(DATA, "vault.lockdown")) and len(kept) == 1
+              and open(os.path.join(aside, kept[0]), "rb").read() == old, "starting over keeps the old vault aside, unchanged")
+        check(page.is_hidden("#forgot"), "no start-over link on the create screen")
+        type_secret(page, "#pw1", MASTER + " new"); type_secret(page, "#pw2", MASTER + " new"); page.click("#lockBtn")
+        page.wait_for_selector("#modalTitle:has-text('Your key file')"); page.click("#modalBody button:has-text('Continue')")
+        page.wait_for_selector("#modalTitle:has-text('A second copy')", timeout=30000); page.click("#modalBody button:has-text('Not now')")
+        check(page.evaluate("window.__TAURI__.core.invoke('list_items')") == [], "after starting over, the new vault is empty")
+except Exception:
+    # Keep a picture of the window for whoever reads the failure.
+    try: page.screenshot(path=os.path.join(SCR, "failure.png")); print("screenshot of the failure:", os.path.join(SCR, "failure.png"))
+    except Exception: pass
+    raise
 finally:
-    subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
+    kill_tree(proc.pid)
 
 # ---------------------------------------------------------------------------------------------- upgrading a v0.1 vault
 # The app can't write the old format, so a test-only helper in lockdown-core writes one (KdfParams::TEST settings).
@@ -216,12 +380,17 @@ try:
             except Exception: time.sleep(0.5)
         page = b.contexts[0].pages[0]
         page.wait_for_selector("#lockBtn:has-text('Upgrade and unlock')")
+        # Hardening (harden.rs), on in this run: the window works, and other programs can't read or inject into it
+        check(not can_open(proc.pid, 0x0010) and not can_open(proc.pid, 0x0020) and not can_open(proc.pid, 0x0002),
+              "other programs can't read, write or inject into the app's memory")
+        check(can_open(proc.pid, 0x1000), "other programs can still see that the app is running")
+        check(window_affinity(proc.pid) == [0x11], "the window is hidden from screenshots and screen sharing")
         check(page.is_hidden("#pw2") and page.is_hidden("#kfRow"), "an old vault asks only for its password")
-        page.fill("#pw1", "wrong"); page.click("#lockBtn")
+        type_secret(page, "#pw1", "wrong"); page.click("#lockBtn")
         page.wait_for_selector("#modalTitle:has-text('Your key file')"); page.click("#modalBody button:has-text('Continue')")
         page.wait_for_selector("#lockErr:has-text('wrong password')", timeout=30000)
         check(not os.listdir(USB2), "a wrong password stops the upgrade before any key file is written")
-        page.fill("#pw1", OLD_PW); page.click("#lockBtn")
+        type_secret(page, "#pw1", OLD_PW); page.click("#lockBtn")
         page.wait_for_selector("#modalTitle:has-text('Your key file')"); page.click("#modalBody button:has-text('Continue')")
         page.wait_for_selector(".list li:has-text('Old Bank')", timeout=30000)
         check(True, "the upgrade keeps the old items")
@@ -230,9 +399,15 @@ try:
         check(v[8] == 3 and bak[8] == 3, "the vault and its backup are both Paranoid now: no copy opens without the key file")
         check(len([f for f in os.listdir(USB2) if f.endswith(".ldkey")]) == 1, "the upgrade saved a key file")
         page.click("#lockNow"); page.wait_for_selector("#lockBtn:has-text('Unlock')")
-        page.fill("#pw1", OLD_PW); page.click("#lockBtn")
+        type_secret(page, "#pw1", OLD_PW); page.click("#lockBtn")
         page.wait_for_selector(".list li:has-text('Old Bank')", timeout=30000)
         check(True, "after the upgrade, password plus key file unlock it")
+except Exception:
+    # Keep a picture of the window for whoever reads the failure.
+    try: page.screenshot(path=os.path.join(SCR, "failure.png")); print("screenshot of the failure:", os.path.join(SCR, "failure.png"))
+    except Exception: pass
+    raise
 finally:
-    subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
+    kill_tree(proc.pid)
 print("ALL PASS" if ok else "SOME FAILED")
+sys.exit(0 if ok else 1)

@@ -165,8 +165,10 @@ fn seal_with(roots: &Roots, aad: &[u8], plaintext: &[u8], skip: u8, format: Form
     let iv3: [u8; IV3] = head[HEAD - T4 - IV3..HEAD - T4].try_into().unwrap();
     let t4: [u8; T4] = head[HEAD - T4..].try_into().unwrap();
 
-    // Layer 1, AES-256-GCM-SIV (AWS-LC)
-    let mut data = Zeroizing::new(plaintext.to_vec());
+    // Layer 1, AES-256-GCM-SIV (AWS-LC). Room for both tags is reserved up front: appending a tag to a full buffer
+    // would move it and leave the plaintext behind, unwiped, in the old one.
+    let mut data = Zeroizing::new(Vec::with_capacity(plaintext.len() + 2 * TAG));
+    data.extend_from_slice(plaintext);
     if off(skip, 1) {
         data.extend_from_slice(&[0; TAG]);
     } else {

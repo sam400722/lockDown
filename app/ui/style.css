@@ -79,6 +79,10 @@ button.go:focus-visible { outline: 1px dotted #fff; outline-offset: 2px; }
 .strength { display: grid; gap: 4px; max-width: 220px; }
 .strength progress { width: 100%; height: 14px; }
 .strength span { font-size: 11px; color: #fff; }
+.forgot { display: block; margin: 14px 0 0 68px; font-size: 11px; color: #fff; }
+.forgot:hover { color: #ffe8a8; }
+.dialog .resetWord { width: 100%; margin-top: 8px; font-family: monospace; letter-spacing: 1px; }
+.dialog .resetErr { color: #a00; font-size: 11px; min-height: 14px; margin: 4px 0 0; }
 .unlocking { font-family: var(--brand); font-size: 48px; font-style: italic; color: #fff; padding-left: 12px; }
 
 /* the balloon tip: errors on the welcome screen */
@@ -161,6 +165,11 @@ button.small { min-width: 0; min-height: 0; width: 26px; height: 24px; padding: 
 .efield input:not(.nm) { height: 22px; }
 .efield textarea { min-height: 64px; resize: vertical; }
 .efield .tools { display: flex; gap: 4px; }
+.efield .secretCell { min-width: 0; }
+.efield .secretCell input { width: 100%; height: 22px; font-size: 13px; }
+.efield .peek { min-height: 22px; display: flex; align-items: center; cursor: pointer; }
+.secretImg { display: block; }
+.genOut .secretImg { margin: 0 auto; }
 .efield .nm.label { line-height: 22px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .edit .addEmail { display: block; margin: 0 0 4px 144px; min-width: 22px; width: 22px; height: 20px; padding: 0; line-height: 18px; }
 

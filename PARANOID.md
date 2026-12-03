@@ -339,6 +339,10 @@ machine. The password and the key file remain the practical targets.
 Sealing and opening through all four layers, measured: 0.13 ms for a 4 KiB body, 1.7 ms for 64 KiB, 26 ms for
 1 MiB. Unlocking is dominated by the KDFs.
 
+**Memory hygiene of the seal (v0.3):** layer 1 works in a buffer with room for both tags reserved up front. Before,
+appending the first tag moved the buffer and left the whole plaintext (the vault key when wrapping, the padded
+body when saving) in freed, unwiped memory; the end-to-end memory scan found it.
+
 ## 10. LD-1
 
 Research only. Outermost, optional, off by default, independently keyed (8.4). Design work happens in its own

@@ -1,11 +1,16 @@
 //! The commands the lockDown window calls. All crypto happens in `lockdown-core`; this layer keeps the one
-//! unlocked vault in memory, saves it to disk after every change, and never hands a secret to the page unless
-//! the user asks to see or edit it. Copying a secret goes straight from Rust to the clipboard and is cleared
-//! again after 30 seconds.
+//! unlocked vault in memory and saves it to disk after every change. **No password ever reaches the page as
+//! text** (secure.rs): password boxes send keystrokes to Rust and commands take the box's slot name; a password
+//! the user asks to see is drawn here and sent as pixels; copying goes straight from Rust to the clipboard, out of
+//! clipboard history, and is cleared again after 30 seconds.
 //!
 //! Every vault is Paranoid (PARANOID.md) and needs its key file. The key file's bytes never pass through the page:
 //! the page only handles its *path*, and Rust reads and writes the file itself.
 
+mod harden;
+mod secure;
+
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -15,8 +20,8 @@ use lockdown_core::{
     Kdf, KeyFile, MergeReport, Seen, Vault, CURRENT_VERSION, KEY_FILE_LEN,
 };
 use serde::{Deserialize, Serialize};
+use secure::{Bitmap, InputState, Inputs};
 use tauri::{AppHandle, Manager, State};
-use tauri_plugin_clipboard_manager::ClipboardExt;
 use zeroize::Zeroizing;
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
@@ -33,6 +38,8 @@ struct AppState {
     vault: Mutex<Option<Vault>>,
     /// The key file the vault was unlocked with: a third save record is kept next to it (often on a USB stick).
     key_path: Mutex<Option<PathBuf>>,
+    /// What's typed in the password boxes, by slot (secure.rs).
+    inputs: Inputs,
 }
 
 type Res<T> = Result<T, String>;
@@ -293,9 +300,9 @@ fn status(s: State<AppState>) -> Status {
 
 /// A new vault: makes the key file, saves it where the user chose, then creates and saves the vault.
 #[tauri::command]
-async fn create_vault(app: AppHandle, password: String, key_file_path: String) -> Res<()> {
-    let password = Zeroizing::new(password);
+async fn create_vault(app: AppHandle, password_slot: String, key_file_path: String) -> Res<()> {
     blocking(app, move |s| {
+        let password = s.inputs.take(&password_slot)?;
         if s.path.exists() {
             return Err("a vault already exists".into());
         }
@@ -314,9 +321,9 @@ async fn create_vault(app: AppHandle, password: String, key_file_path: String) -
 
 #[tauri::command]
 /// Unlocks. Returns a notice for the user, if there is one (see [`check_rollback`]).
-async fn unlock(app: AppHandle, password: String, key_file_path: String) -> Res<Option<String>> {
-    let password = Zeroizing::new(password);
+async fn unlock(app: AppHandle, password_slot: String, key_file_path: String) -> Res<Option<String>> {
     blocking(app, move |s| {
+        let password = s.inputs.take(&password_slot)?;
         let bytes = std::fs::read(&s.path).map_err(err)?;
         // Version 2 (v0.2.0) opens here too; it is re-saved as version 3 straight away (needs_save).
         if file_version(&bytes).map_err(err)? < 2 {
@@ -343,9 +350,9 @@ async fn unlock(app: AppHandle, password: String, key_file_path: String) -> Res<
 /// re-encrypts as Paranoid, re-opens the result to check it, and replaces the backup so no copy that opens
 /// without the key file is left.
 #[tauri::command]
-async fn upgrade_vault(app: AppHandle, password: String, key_file_path: String) -> Res<Option<String>> {
-    let password = Zeroizing::new(password);
+async fn upgrade_vault(app: AppHandle, password_slot: String, key_file_path: String) -> Res<Option<String>> {
     blocking(app, move |s| {
+        let password = s.inputs.take(&password_slot)?;
         let bytes = std::fs::read(&s.path).map_err(err)?;
         if file_version(&bytes).map_err(err)? != 1 {
             return Err("this vault doesn't need upgrading".into());
@@ -370,6 +377,51 @@ async fn upgrade_vault(app: AppHandle, password: String, key_file_path: String) 
     .await
 }
 
+/// The word the user types to confirm [`reset_vault`].
+const RESET_WORD: &str = "DELETE";
+
+/// Starting over when the password is forgotten or every key file is lost: nothing can open the vault then, so
+/// the only way on is a new one. Locked vaults only, and only with the confirm word typed. The old vault and its
+/// backup aren't destroyed but moved into `old vaults/` (still encrypted, still needing the same password and key
+/// file), in case the password comes back to mind or a key file turns up. The memory of the old key file goes.
+/// Returns the folder they were moved to.
+#[tauri::command]
+fn reset_vault(s: State<AppState>, confirm: String) -> Res<String> {
+    if confirm.trim() != RESET_WORD {
+        return Err(format!("type {RESET_WORD} to confirm"));
+    }
+    if s.vault.lock().map_err(err)?.is_some() {
+        return Err("lock the vault first".into());
+    }
+    let dest = set_aside(&s.dir, &s.path)?;
+    let _ = std::fs::remove_file(memo_path(&s.dir));
+    s.inputs.clear_all();
+    Ok(dest.to_string_lossy().into_owned())
+}
+
+/// Moves the vault and its backup into `old vaults/`, named by the time, never over another file.
+fn set_aside(dir: &Path, path: &Path) -> Res<PathBuf> {
+    let folder = dir.join("old vaults");
+    std::fs::create_dir_all(&folder).map_err(err)?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(err)?.as_secs();
+    let mut n = 0;
+    let base = loop {
+        let b = if n == 0 { format!("vault-{stamp}") } else { format!("vault-{stamp}-{n}") };
+        if !folder.join(format!("{b}.lockdown")).exists() {
+            break b;
+        }
+        n += 1;
+    };
+    if path.exists() {
+        std::fs::rename(path, folder.join(format!("{base}.lockdown"))).map_err(err)?;
+    }
+    let bak = bak_path(path);
+    if bak.exists() {
+        std::fs::rename(&bak, folder.join(format!("{base}.lockdown.bak"))).map_err(err)?;
+    }
+    Ok(folder)
+}
+
 /// Saves a second copy of the key file somewhere else (never over an existing file).
 #[tauri::command]
 fn save_key_file_copy(s: State<AppState>, path: String) -> Res<()> {
@@ -385,12 +437,13 @@ fn lock(s: State<AppState>) {
     if let Ok(mut k) = s.key_path.lock() {
         *k = None;
     }
+    s.inputs.clear_all();
 }
 
 #[tauri::command]
-async fn change_password(app: AppHandle, current: String, new: String) -> Res<()> {
-    let (current, new) = (Zeroizing::new(current), Zeroizing::new(new));
+async fn change_password(app: AppHandle, current_slot: String, new_slot: String) -> Res<()> {
     blocking(app, move |s| {
+        let (current, new) = (s.inputs.take(&current_slot)?, s.inputs.take(&new_slot)?);
         let bytes = std::fs::read(&s.path).map_err(err)?;
         with_vault(s, |v| {
             Vault::open(&bytes, current.as_bytes(), &v.key_file(), kdf()).map_err(|_| "the current password is wrong".to_string())?;
@@ -446,29 +499,46 @@ fn get_item(s: State<AppState>, id: String) -> Res<Item> {
     with_vault(&s, |v| v.get(&id).cloned().ok_or_else(|| "no such item".into()))
 }
 
-#[tauri::command]
-fn reveal(s: State<AppState>, id: String, field: usize) -> Res<String> {
-    with_vault(&s, |v| {
-        v.secret(&id, field).map(|s| s.to_string()).ok_or_else(|| "no such field".into())
-    })
+/// Which secret to draw: a saved item's field, or what's typed in a password box.
+#[derive(Deserialize)]
+struct SecretSource {
+    slot: Option<String>,
+    id: Option<String>,
+    field: Option<usize>,
 }
 
-/// Copies a field to the clipboard and clears it after 30 seconds, if it still holds that value.
+/// Draws a secret for the page to show: pixels, never text (secure.rs). `px` is the text height in device pixels.
+#[tauri::command]
+fn render_secret(s: State<AppState>, source: SecretSource, px: i32) -> Res<Bitmap> {
+    let text = match source {
+        SecretSource { slot: Some(slot), .. } => s.inputs.peek(&slot)?,
+        SecretSource { id: Some(id), field: Some(field), .. } => {
+            with_vault(&s, |v| v.secret(&id, field).ok_or_else(|| "no such field".into()))?
+        }
+        _ => return Err("nothing to show".into()),
+    };
+    secure::render(&text, px)
+}
+
+/// Copies a field to the clipboard (out of clipboard history) and clears it after 30 seconds if it's still there.
 #[tauri::command]
 fn copy_field(app: AppHandle, s: State<AppState>, id: String, field: usize) -> Res<()> {
-    let value = Zeroizing::new(reveal(s, id, field)?);
-    app.clipboard().write_text(value.to_string()).map_err(err)?;
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(CLIPBOARD_CLEAR_SECS));
-        if app.clipboard().read_text().map(|t| t == *value).unwrap_or(false) {
-            let _ = app.clipboard().write_text(String::new());
-        }
-    });
-    Ok(())
+    let value = with_vault(&s, |v| v.secret(&id, field).ok_or_else(|| "no such field".into()))?;
+    secure::copy_secret(&app, &value, CLIPBOARD_CLEAR_SECS)
 }
 
+/// Saves an item. Its password fields come empty from the page; `secret_slots` maps a field's index to the
+/// password box holding its new value. A password field with no new value keeps its password (Vault::upsert).
 #[tauri::command]
-fn save_item(s: State<AppState>, mut item: Item) -> Res<String> {
+fn save_item(s: State<AppState>, mut item: Item, secret_slots: Option<HashMap<usize, String>>) -> Res<String> {
+    for (i, slot) in secret_slots.unwrap_or_default() {
+        let value = s.inputs.take(&slot)?;
+        if let Some(f) = item.fields.get_mut(i) {
+            if !value.is_empty() {
+                f.value = value.to_string(); // sealed (and this copy wiped) by upsert
+            }
+        }
+    }
     for f in &mut item.fields {
         f.secret = is_secret_name(&f.name);
     }
@@ -494,9 +564,40 @@ fn quit(app: AppHandle, s: State<AppState>) {
     app.exit(0);
 }
 
+// ---------------------------------------------------------------------------------------------- password boxes
+
+/// One edit to a password box: `insert` typed text, `back` (backspace), `clear`, or `paste` (Rust reads the
+/// clipboard itself). Returns only the length and a strength estimate.
 #[tauri::command]
-fn generate(length: usize, symbols: bool) -> String {
-    generate_password(length, symbols).to_string()
+fn secure_input(app: AppHandle, s: State<AppState>, slot: String, op: String, text: Option<String>) -> Res<InputState> {
+    match op.as_str() {
+        "insert" => s.inputs.insert(&slot, text.as_deref().unwrap_or("")),
+        "back" => s.inputs.back(&slot),
+        "clear" => s.inputs.clear(&slot),
+        "paste" => {
+            let t = secure::paste_text(&app)?;
+            s.inputs.insert(&slot, t.trim_end_matches(['\r', '\n']))
+        }
+        _ => Err("unknown edit".into()),
+    }
+}
+
+/// Whether two password boxes hold the same text (the "type it again" check).
+#[tauri::command]
+fn secure_equal(s: State<AppState>, a: String, b: String) -> Res<bool> {
+    s.inputs.equal(&a, &b)
+}
+
+/// Fills a password box with a new random password. The page sees only its length (and a drawing, if asked).
+#[tauri::command]
+fn secure_generate(s: State<AppState>, slot: String, length: usize, symbols: bool) -> Res<InputState> {
+    s.inputs.set(&slot, &generate_password(length, symbols))
+}
+
+/// Moves a password box's contents into another (the generator's preview into the box it was opened from).
+#[tauri::command]
+fn secure_move(s: State<AppState>, from: String, to: String) -> Res<InputState> {
+    s.inputs.move_to(&from, &to)
 }
 
 // ---------------------------------------------------------------------------------------------- moving between devices
@@ -504,15 +605,18 @@ fn generate(length: usize, symbols: bool) -> String {
 /// The export file, base64-encoded for the trip to the page, which writes it where the user chose. Sealed with
 /// the same key file as the vault, so importing needs it too.
 #[tauri::command]
-async fn export_vault(app: AppHandle, password: String) -> Res<String> {
-    let password = Zeroizing::new(password);
-    blocking(app, move |s| with_vault(s, |v| Ok(B64.encode(v.export(password.as_bytes()).map_err(err)?)))).await
+async fn export_vault(app: AppHandle, password_slot: String) -> Res<String> {
+    blocking(app, move |s| {
+        let password = s.inputs.take(&password_slot)?;
+        with_vault(s, |v| Ok(B64.encode(v.export(password.as_bytes()).map_err(err)?)))
+    })
+    .await
 }
 
 #[tauri::command]
-async fn import_vault(app: AppHandle, data: String, password: String) -> Res<MergeReport> {
-    let password = Zeroizing::new(password);
+async fn import_vault(app: AppHandle, data: String, password_slot: String) -> Res<MergeReport> {
     blocking(app, move |s| {
+        let password = s.inputs.take(&password_slot)?;
         let bytes = B64.decode(data).map_err(|_| "not a lockDown file".to_string())?;
         with_vault(s, |v| {
             let r = v.import(&bytes, password.as_bytes()).map_err(err)?;
@@ -523,10 +627,54 @@ async fn import_vault(app: AppHandle, data: String, password: String) -> Res<Mer
     .await
 }
 
+// ---------------------------------------------------------------------------------------------- settings
+
+/// Settings kept in `settings.json` in the data folder. Not secret.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct Settings {
+    /// Let screenshots, screen recording and screen sharing see the window. Off: it shows as black to them.
+    allow_screenshots: bool,
+}
+
+fn settings_path(dir: &Path) -> PathBuf {
+    dir.join("settings.json")
+}
+
+fn read_settings(dir: &Path) -> Settings {
+    std::fs::read(settings_path(dir)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+#[tauri::command]
+fn get_settings(s: State<AppState>) -> Settings {
+    read_settings(&s.dir)
+}
+
+#[tauri::command]
+fn set_allow_screenshots(app: AppHandle, s: State<AppState>, allow: bool) -> Res<()> {
+    let window = app.get_webview_window("main").ok_or("no window")?;
+    harden::exclude_from_capture(&window, !allow)?;
+    let mut settings = read_settings(&s.dir);
+    settings.allow_screenshots = allow;
+    std::fs::write(settings_path(&s.dir), serde_json::to_vec(&settings).map_err(err)?).map_err(err)
+}
+
 // ---------------------------------------------------------------------------------------------- start
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    harden::safe_dll_search();
+    // Other programs running as the user can't read lockDown's memory or inject into it (harden.rs). Debug
+    // builds under test can leave it off, so the end-to-end test can scan the memory for leaked passwords.
+    #[cfg(debug_assertions)]
+    let readable = std::env::var_os("LOCKDOWN_TEST_READABLE").is_some();
+    #[cfg(not(debug_assertions))]
+    let readable = false;
+    if !readable {
+        if let Err(e) = harden::protect_process() {
+            eprintln!("lockDown: process hardening failed: {e}");
+        }
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
@@ -554,12 +702,18 @@ pub fn run() {
             }
             std::fs::create_dir_all(&dir)?;
             std::fs::create_dir_all(&local_dir)?;
+            if let Some(w) = app.get_webview_window("main") {
+                if let Err(e) = harden::exclude_from_capture(&w, !read_settings(&dir).allow_screenshots) {
+                    eprintln!("lockDown: screenshot protection: {e}");
+                }
+            }
             app.manage(AppState {
                 path: dir.join("vault.lockdown"),
                 dir,
                 local_dir,
                 vault: Mutex::new(None),
                 key_path: Mutex::new(None),
+                inputs: Inputs::default(),
             });
             Ok(())
         })
@@ -568,18 +722,24 @@ pub fn run() {
             create_vault,
             unlock,
             upgrade_vault,
+            reset_vault,
             save_key_file_copy,
             lock,
             change_password,
             list_items,
             get_item,
-            reveal,
+            render_secret,
             copy_field,
             save_item,
             delete_item,
-            generate,
+            secure_input,
+            secure_equal,
+            secure_generate,
+            secure_move,
             export_vault,
             import_vault,
+            get_settings,
+            set_allow_screenshots,
             quit
         ])
         .run(tauri::generate_context!())
@@ -609,7 +769,14 @@ mod tests {
         let local_dir = temp_dir(&format!("{name}-local"));
         let usb = temp_dir(&format!("{name}-usb"));
         let key = usb.join("k.ldkey");
-        let s = AppState { path: dir.join("vault.lockdown"), dir, local_dir, vault: Mutex::new(None), key_path: Mutex::new(Some(key.clone())) };
+        let s = AppState {
+            path: dir.join("vault.lockdown"),
+            dir,
+            local_dir,
+            vault: Mutex::new(None),
+            key_path: Mutex::new(Some(key.clone())),
+            inputs: Inputs::default(),
+        };
         (s, key)
     }
 
@@ -635,6 +802,35 @@ mod tests {
             assert!(open(&bytes, b"old password").is_err(), "{f:?} still opens with the old password");
             assert!(open(&bytes, b"new password").is_ok());
         }
+        cleanup(&s, &key);
+    }
+
+    #[test]
+    fn starting_over_sets_the_old_vault_aside_and_a_new_one_can_be_made() {
+        let (s, key) = state("reset");
+        let mut v = Vault::create(b"forgotten password", &KF, Kdf::TEST).unwrap();
+        save(&s, &mut v).unwrap();
+        save(&s, &mut v).unwrap(); // a .bak too
+        let old = std::fs::read(&s.path).unwrap();
+
+        let folder = set_aside(&s.dir, &s.path).unwrap();
+        assert!(!s.path.exists() && !bak_path(&s.path).exists());
+        let moved: Vec<_> = std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.path()).collect();
+        assert_eq!(moved.len(), 2);
+        let kept = moved.iter().find(|p| p.extension().unwrap() == "lockdown").unwrap();
+        assert_eq!(std::fs::read(kept).unwrap(), old, "the old vault is kept byte for byte");
+
+        // A second reset in the same second doesn't overwrite the first.
+        let mut v2 = Vault::create(b"another", &KF, Kdf::TEST).unwrap();
+        save(&s, &mut v2).unwrap();
+        set_aside(&s.dir, &s.path).unwrap();
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 3);
+
+        // A new vault (new id) is saved and isn't mistaken for a rollback of the old one.
+        let mut fresh = Vault::create(b"new password", &KF, Kdf::TEST).unwrap();
+        save(&s, &mut fresh).unwrap();
+        let reopened = open(&std::fs::read(&s.path).unwrap(), b"new password").unwrap();
+        assert!(check_rollback(&seen_files(&s, Some(&key)), &reopened).is_ok());
         cleanup(&s, &key);
     }
 

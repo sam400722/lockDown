@@ -50,8 +50,12 @@ unlocked.
 The goal is to shrink **what** is in memory, **for how long**, and **where**, not to make it impossible.
 
 **To explore**
-- [ ] Move all secret entry and display out of the webview's JavaScript (the biggest gap today). Options: native
-      password fields, or a Rust-rendered secret view, so JS only ever sees placeholders.
+- [x] Move all secret entry and display out of the webview's JavaScript. **Done (v0.3)**, `app/src-tauri/src/secure.rs`:
+      password boxes forward each keystroke to a Rust buffer (reserved up front, so it never moves) and know only
+      the length; paste is read by Rust; commands take a slot name; a shown password is drawn with GDI and sent as
+      a coverage bitmap for a canvas; the generator fills a slot and previews it the same way; copying writes the
+      clipboard with Win32, excluded from history and cloud clipboard, cleared by sequence number. Left: single
+      keystrokes pass through the renderer, and pixels while shown.
 - [x] Keep the vault **encrypted in RAM** and decrypt one field only when it's used, then wipe it. **Done (v0.3)**
       for passwords and keys (`core/src/memory.rs`): on Windows `CryptProtectMemory` (same-process; the key is held
       by the OS, so dumps, pagefile and hibernation see ciphertext); elsewhere a per-process XChaCha20 key, which is
@@ -62,8 +66,12 @@ The goal is to shrink **what** is in memory, **for how long**, and **where**, no
 - [ ] Hardware-held keys: TPM on Windows; Android Keystore / StrongBox, so the key-wrapping key never sits in app memory.
 - [ ] Process hardening: Windows process mitigation policies, denying debugger attach where the OS allows it.
       Anti-debug tricks can be bypassed easily, so they're defense in depth, not a defense.
-- [ ] Measure it: dump our own process memory during a test session and search it for known test secrets.
-      This becomes a regression test: "secret X must not appear in a memory dump taken at step Y."
+- [x] Measure it: dump our own process memory during a test session and search it for known test secrets.
+      **Done (v0.3)**: the end-to-end test reads every committed page of the app and of each WebView2 process after
+      a whole session and searches for the master and item passwords (UTF-8 and UTF-16). It found three real leaks
+      on the way, all fixed: the vault JSON written into a growing buffer, layer 1 appending its tag to a full
+      buffer (both left the whole plaintext body in freed memory on every save), and Windows freeing our clipboard
+      buffer unwiped.
 
 ---
 
@@ -80,9 +88,15 @@ defense is **not typing the secret at all**.
 - [ ] Unlock without typing: Windows Hello / TPM, a FIDO2 security key (hmac-secret extension), fingerprint on
       Android. The password remains as a fallback.
 - [ ] A randomized on-screen keypad for the master password (defeats keystroke loggers). Pair it with screen-capture
-      blocking: `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` on Windows, `FLAG_SECURE` on Android (already on).
-- [ ] Keystroke noise: inject decoy keystrokes the app filters out but a hook-based logger records. Research how
-      keystroke-encryption tools work and what they can and can't stop.
+      blocking (**done on Windows, v0.3**, see 4; `FLAG_SECURE` on Android, already on).
+- [x] Keystroke noise: researched, **not doing it**. The open-source anti-keylogger KeyloggerBlocker (GPL-3.0) blocks
+      nothing: after each key it moves focus to a decoy window and types 3-6 random keys there, so a logger records
+      junk mixed in; raw-input, polling and driver loggers aren't affected and focus-switching misfires. Ghostpress
+      and KeyScrambler are closed. The key file already makes a logged password useless alone.
+- [ ] Secure desktop for the master password (KeePass and 1Password do it: `CreateDesktop`/`SwitchDesktop`, as UAC).
+      Most keyloggers only watch the normal desktop, but a logger can attach to every new desktop (Trustwave
+      TWSL2014-012; 1Password now scans it for unexpected processes), KeePass keeps it off by default for IME and
+      compatibility problems, and it needs a native password box instead of the page. Later, if at all.
 - [ ] Android keyboards are the main keylogger risk on phones: an in-app keypad, plus `IME_FLAG_NO_PERSONALIZED_LEARNING`
       and no-suggestion flags so the system keyboard doesn't learn or store the password.
 - [ ] Split entry: part typed, part clicked or picked, so no single channel has the whole password.
@@ -105,6 +119,8 @@ asks for it**.
 - [ ] Remove the `INTERNET` permission from the Android app (Tauri's template adds it), so the OS itself forbids
       network access. Confirm the app still works without it.
 - [ ] Swap/hibernation: locked pages (see 2).
+- [x] Screen capture: **done on Windows (v0.3)**, `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`: screenshots,
+      recording and screen sharing see a black window. On by default; Tools > "Allow screenshots" turns it off.
 - [ ] Clipboard: shorter clear time, Android's `EXTRA_IS_SENSITIVE` flag so the clipboard preview hides it,
       Windows clipboard-history exclusion (`ExcludeClipboardContentFromMonitorProcessing`).
 - [ ] IPC: no secret crosses Rust → JS in plain form (see 2). Measure it by logging every IPC payload in a test build
@@ -147,7 +163,11 @@ determined expert. Some of them are real OS protections, though, not just tricks
 **To explore**
 - [ ] **Real protections:**
   - Windows: tighten our own process's security descriptor so other non-admin processes can't open it with
-    `PROCESS_VM_READ` / `PROCESS_VM_WRITE`, and enable process mitigation policies (signed-images-only, no dynamic code).
+    `PROCESS_VM_READ` / `PROCESS_VM_WRITE`. **Done (v0.3)**, `app/src-tauri/src/harden.rs`, as KeePassXC's
+    `createWindowsDACL`: the user keeps only SYNCHRONIZE, QUERY_LIMITED_INFORMATION and TERMINATE; an OWNER RIGHTS
+    ACE stops the owner rewriting it. WebView2 works with it. Also done: no DLLs from the current folder
+    (`SetDllDirectoryW("")`, safe search mode). Still to do: process mitigation policies (signed-images-only, no
+    dynamic code; check what WebView2 tolerates).
   - Android/Linux: `prctl(PR_SET_DUMPABLE, 0)`, which blocks non-root `ptrace` attach and core dumps.
   - Android: release builds are already `debuggable=false`; keep it that way.
 - [ ] **Detection** (bypassable, defense in depth): `IsDebuggerPresent`, `CheckRemoteDebuggerPresent`,
