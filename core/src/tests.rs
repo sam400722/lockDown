@@ -140,6 +140,12 @@ fn header_cannot_be_rewritten_to_weaker_settings() {
     }
     // Absurd settings are refused before any work is done.
     assert!(KdfParams { m_kib: u32::MAX, t: 1, p: 1 }.check().is_err());
+    // The old ceiling (4 GiB, 32 passes) would keep a crafted file's unlock attempt busy for minutes.
+    assert!(KdfParams { m_kib: 4 * 1024 * 1024, t: 32, p: 16 }.check().is_err());
+    assert!(KdfParams { m_kib: 2 * 1024 * 1024, t: 8, p: 4 }.check().is_err());
+    for honest in [KdfParams::DESKTOP, KdfParams::MOBILE, KdfParams::TEST] {
+        honest.check().unwrap();
+    }
     assert!(ScryptParams { log_n: 30, r: 8, p: 1 }.check().is_err());
 }
 

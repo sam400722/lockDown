@@ -72,11 +72,13 @@ impl KdfParams {
     pub const TEST: KdfParams = KdfParams { m_kib: 8 * 1024, t: 1, p: 1 };
 
     /// Refuses settings no honest lockDown file would carry, so a crafted file can't make a device allocate
-    /// unbounded memory, nor be weakened below a floor.
+    /// unbounded memory or work for minutes, nor be weakened below a floor. The ceiling is memory up to 2 GiB and
+    /// memory times passes up to 8 GiB: room above the desktop setting (1 GiB, 3 passes), no more.
     pub fn check(&self) -> Result<(), Error> {
-        let ok = (8 * 1024..=4 * 1024 * 1024).contains(&self.m_kib)
-            && (1..=32).contains(&self.t)
-            && (1..=16).contains(&self.p);
+        let ok = (8 * 1024..=2 * 1024 * 1024).contains(&self.m_kib)
+            && (1..=8).contains(&self.t)
+            && (1..=16).contains(&self.p)
+            && (self.m_kib as u64) * (self.t as u64) <= 8 * 1024 * 1024;
         if ok { Ok(()) } else { Err(Error::Format("unreasonable key-derivation settings")) }
     }
 }

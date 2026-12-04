@@ -149,7 +149,10 @@ Header JSON (every field authenticated, see 6.3):
 
 The reader accepts only the exact layer list above (plus LD-1 if `ld1` is true), and enforces minimums on every
 KDF parameter as v1 does, so an attacker can't rewrite the header to ask for fewer layers or cheap settings. The
-seals would fail anyway, but the check refuses the file before any expensive work.
+seals would fail anyway, but the check refuses the file before any expensive work. It also enforces ceilings, so a
+crafted vault or export can't make an unlock attempt run for minutes or exhaust a phone's memory: Argon2id at most
+2 GiB and 8 GiB of memory-passes in all, scrypt at most 1 GiB of memory-passes (twice the desktop settings; found
+by fuzzing, see `core/fuzz`).
 
 **Older versions are read-only.** Version 2 (v0.2.0) is identical except that layers 1 and 2 of each seal
 authenticated only the bytes before the seal, not the seal's own head (6.3); a version 2 vault opens and is saved

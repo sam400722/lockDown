@@ -86,12 +86,14 @@ impl ScryptParams {
         128 * self.r as u64 * (1u64 << self.log_n.min(40))
     }
 
-    /// Refuses settings no honest file would carry: unbounded memory, or below a floor.
+    /// Refuses settings no honest file would carry: below a floor, or more work than twice the desktop setting
+    /// (memory times passes at most 1 GiB). A crafted vault or export could otherwise make one unlock attempt run
+    /// for minutes or exhaust a phone's memory (found by fuzzing: N = 2^20 with p = 4 used to be accepted).
     pub fn check(&self) -> Result<(), Error> {
         let ok = (10..=24).contains(&self.log_n)
             && (1..=32).contains(&self.r)
-            && (1..=16).contains(&self.p)
-            && self.memory() <= 4 << 30;
+            && (1..=2).contains(&self.p)
+            && self.memory().saturating_mul(self.p as u64) <= 1 << 30;
         if ok { Ok(()) } else { Err(Error::Format("unreasonable key-derivation settings")) }
     }
 }
@@ -268,6 +270,9 @@ mod tests {
             ScryptParams { log_n: 30, r: 8, p: 1 }, // a memory bomb
             ScryptParams { log_n: 20, r: 0, p: 1 },
             ScryptParams { log_n: 22, r: 32, p: 1 }, // 16 GiB
+            ScryptParams { log_n: 20, r: 8, p: 4 },  // found by fuzzing: 1 GiB four times over
+            ScryptParams { log_n: 21, r: 8, p: 1 },  // 2 GiB
+            ScryptParams { log_n: 19, r: 8, p: 16 }, // the old ceiling's 16 passes
         ] {
             assert!(p.check().is_err(), "{p:?} accepted");
         }
