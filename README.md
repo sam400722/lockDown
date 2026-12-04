@@ -115,7 +115,11 @@ from Windows:
 - *Shown passwords* are drawn in Rust with the system's monospace font (DejaVu, Liberation, Noto, or fontconfig's).
 - *The key file* is looked for on drives mounted under `/run/media/<you>`, `/media` and `/mnt`.
 - *The second rollback record* goes in `~/.local/state/com.sam.lockdown` (the vault is in `~/.local/share/`).
-- *No screenshot blocking:* X11 lets any program read the screen, so the switch is hidden.
+- *Locks before sleep and hibernation,* and when the session locks, through logind (systemd or elogind): a
+  hibernation image is all of RAM on disk, so the vault is locked before it's written. Without logind the
+  other auto-locks still apply.
+- *No screenshot blocking:* X11 lets any program read the screen, so the switch is hidden. On Wayland, screen capture
+  already asks you first (a portal), so there's nothing for lockDown to add.
 
  the same app and vault format as the desktop. The key file is
 picked once with the system file picker (or saved through the save sheet when the vault is made on the phone),

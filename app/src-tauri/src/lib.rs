@@ -11,6 +11,8 @@ mod harden;
 #[cfg(target_os = "android")]
 mod phone;
 mod secure;
+#[cfg(target_os = "linux")]
+mod sleep;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -577,7 +579,7 @@ async fn create_vault(app: AppHandle, password_slot: String, key_file_path: Stri
         save(s, &mut v)?;
         keep_key_file(app, s, &key_file_path, &kf)?;
         *s.vault.lock().map_err(err)? = Some(v);
-        set_lock_at(&s, IDLE_SECS);
+        set_lock_at(s, IDLE_SECS);
         // The password was typed seconds ago: the key file copy and recovery words offered next don't ask again.
         grant_confirmed(s, 120)?;
         Ok(())
@@ -674,7 +676,7 @@ async fn unlock(app: AppHandle, password_slot: String, key_file_path: String) ->
         }
         keep_key_file(app, s, &key_file_path, &kf)?;
         *s.vault.lock().map_err(err)? = Some(v);
-        set_lock_at(&s, IDLE_SECS);
+        set_lock_at(s, IDLE_SECS);
         Ok(notice)
     })
     .await
@@ -705,7 +707,7 @@ async fn upgrade_vault(app: AppHandle, password_slot: String, key_file_path: Str
         }
         keep_key_file(app, s, &key_file_path, &kf)?;
         *s.vault.lock().map_err(err)? = Some(v);
-        set_lock_at(&s, IDLE_SECS);
+        set_lock_at(s, IDLE_SECS);
         grant_confirmed(s, 120)?;
         Ok(notice)
     })
@@ -1294,6 +1296,17 @@ pub fn run() {
                 lock_at: Mutex::new(None),
             });
             watch_idle(app.handle().clone());
+            #[cfg(target_os = "linux")]
+            {
+                let h = app.handle().clone();
+                sleep::watch(move |_why| {
+                    let s = h.state::<AppState>();
+                    if s.vault.lock().map(|g| g.is_some()).unwrap_or(false) {
+                        lock_now(&h, &s);
+                        let _ = h.emit("vault-locked", ());
+                    }
+                });
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

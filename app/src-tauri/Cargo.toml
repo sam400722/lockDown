@@ -41,6 +41,8 @@ fontdue = "0.9.5"
 libc = "0.2"
 # Wayland's data-control protocol where the compositor offers it (labwc, sway, KDE...), else X11/XWayland.
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
+# Lock before sleep and on session lock (sleep.rs): logind's D-Bus signals. Already built for Tauri's windows (tao).
+dbus = "0.9"
 
 # Android: the same process hardening as Linux (harden.rs, prctl).
 [target.'cfg(target_os = "android")'.dependencies]

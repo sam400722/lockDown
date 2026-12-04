@@ -2237,6 +2237,7 @@ version = "0.4.1"
 dependencies = [
  "arboard",
  "base64 0.23.1",
+ "dbus",
  "fontdue",
  "libc",
  "lockdown-core",
