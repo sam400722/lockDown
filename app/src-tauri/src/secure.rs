@@ -217,9 +217,57 @@ pub fn render(text: &str, px: i32) -> Result<Bitmap, String> {
     }
 }
 
+/// Other platforms: the device's own monospace font, rasterized in Rust (fontdue), so no font is bundled.
 #[cfg(not(windows))]
-pub fn render(_text: &str, _px: i32) -> Result<Bitmap, String> {
-    Err("showing a password isn't available on this device yet; copy it instead".into())
+pub fn render(text: &str, px: i32) -> Result<Bitmap, String> {
+    use std::sync::OnceLock;
+    static FONT: OnceLock<Option<fontdue::Font>> = OnceLock::new();
+    const FONTS: &[&str] = &[
+        "/system/fonts/DroidSansMono.ttf", // Android
+        "/system/fonts/CutiveMono.ttf",
+        "/system/fonts/Roboto-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", // Linux
+        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+        "/System/Library/Fonts/Menlo.ttc", // macOS
+    ];
+    let font = FONT.get_or_init(|| {
+        FONTS.iter().find_map(|p| std::fs::read(p).ok().and_then(|b| fontdue::Font::from_bytes(b, fontdue::FontSettings::default()).ok()))
+    });
+    let font = font.as_ref().ok_or("no font to draw the password with; copy it instead")?;
+    Ok(draw(font, text, px))
+}
+
+/// Draws `text` in one line with `font`: a coverage bitmap like [`render`]'s on Windows.
+#[cfg(any(not(windows), test))]
+fn draw(font: &fontdue::Font, text: &str, px: i32) -> Bitmap {
+    use base64::Engine as _;
+    let size = px.clamp(8, 96) as f32;
+    let pad = ((size / 4.0) as i32).max(2);
+    let lm = font.horizontal_line_metrics(size);
+    let (ascent, descent) = lm.map(|m| (m.ascent, m.descent)).unwrap_or((size * 0.8, -size * 0.2));
+    let glyphs: Vec<(fontdue::Metrics, Zeroizing<Vec<u8>>)> =
+        text.chars().map(|c| { let (m, b) = font.rasterize(c, size); (m, Zeroizing::new(b)) }).collect();
+    let width = glyphs.iter().map(|(m, _)| m.advance_width).sum::<f32>().ceil() as i32 + 2 * pad;
+    let height = (ascent - descent).ceil() as i32 + pad;
+    let (w, h) = (width.max(1), height.max(1));
+    let mut alpha = Zeroizing::new(vec![0u8; (w * h) as usize]);
+    let baseline = pad / 2 + ascent.round() as i32;
+    let mut pen = pad as f32;
+    for (m, bmp) in &glyphs {
+        let x0 = pen.round() as i32 + m.xmin;
+        let y0 = baseline - m.height as i32 - m.ymin;
+        for gy in 0..m.height as i32 {
+            for gx in 0..m.width as i32 {
+                let (x, y) = (x0 + gx, y0 + gy);
+                if x >= 0 && y >= 0 && x < w && y < h {
+                    let a = &mut alpha[(y * w + x) as usize];
+                    *a = (*a).max(bmp[(gy * m.width as i32 + gx) as usize]);
+                }
+            }
+        }
+        pen += m.advance_width;
+    }
+    Bitmap { width: w as u32, height: h as u32, alpha: base64::engine::general_purpose::STANDARD.encode(&*alpha) }
 }
 
 // ---------------------------------------------------------------------------------------------- the clipboard
@@ -353,7 +401,11 @@ pub fn copy_secret(app: &tauri::AppHandle, text: &str, secs: u64) -> Result<(), 
         });
         Ok(())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "android")]
+    {
+        crate::phone::copy_secret(app, text, secs)
+    }
+    #[cfg(all(not(windows), not(target_os = "android")))]
     {
         use sha2::Digest as _;
         use tauri_plugin_clipboard_manager::ClipboardExt;
@@ -451,6 +503,26 @@ mod tests {
         assert_eq!(alpha.len(), (b.width * b.height) as usize);
         assert!(alpha.iter().any(|&a| a > 200), "nothing drawn");
         assert!(render("Zq9-secret-longer", 16).unwrap().width > b.width);
+    }
+
+    /// The font drawing other platforms use (Android: the phone's DroidSansMono), here with Windows' Consolas.
+    #[cfg(windows)]
+    #[test]
+    fn the_font_drawing_for_phones_draws_the_same_kind_of_bitmap() {
+        let font = fontdue::Font::from_bytes(std::fs::read(r"C:\Windows\Fonts\consola.ttf").unwrap(), fontdue::FontSettings::default()).unwrap();
+        use base64::Engine as _;
+        let decode = |b: &Bitmap| base64::engine::general_purpose::STANDARD.decode(&b.alpha).unwrap();
+        let b = draw(&font, "Zq9-secret", 16);
+        let gdi = render("Zq9-secret", 16).unwrap();
+        assert_eq!(decode(&b).len(), (b.width * b.height) as usize);
+        assert!(decode(&b).iter().any(|&a| a > 200), "nothing drawn");
+        assert!(b.width.abs_diff(gdi.width) <= 4 && b.height.abs_diff(gdi.height) <= 6, "about GDI's size: {}x{} vs {}x{}", b.width, b.height, gdi.width, gdi.height);
+        // Monospace: as wide for thin letters as for wide ones; descenders, accents and odd characters stay inside.
+        assert_eq!(draw(&font, "iiii", 16).width, draw(&font, "WWWW", 16).width);
+        for t in ["gjpqy", "ÉÅÇ", "\u{1F512}", ""] {
+            let b = draw(&font, t, 40);
+            assert_eq!(decode(&b).len(), (b.width * b.height) as usize);
+        }
     }
 }
 

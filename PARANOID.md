@@ -3,7 +3,8 @@
 **Status: built on desktop (format version 3 since v0.3.0).** Key derivation (sections 3 and 4,
 `core/src/paranoid.rs`), the seal (section 6, `core/src/cascade.rs`), the file format and the upgrades from v0.1 and
 v0.2 (sections 5 and 7, `core/src/lib.rs`, `core/src/legacy.rs`), and the desktop's key-file handling (7.2,
-`app/src-tauri/src/lib.rs`). Not yet: Android, LD-1, an outside review. This is step 1 of the plan in
+`app/src-tauri/src/lib.rs`), and Android's (section 2: Keystore-held copy, `app/src-tauri/src/phone.rs`; built,
+not yet run on a phone). Not yet: LD-1, an outside review. This is step 1 of the plan in
 [RESEARCH.md](RESEARCH.md#1-the-paranoid-protocol): fix the exact construction, and the argument for it, before
 writing code. It will change as it gets reviewed; every change is recorded at the bottom.
 

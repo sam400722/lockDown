@@ -30,3 +30,9 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graph
 
 [target.'cfg(not(windows))'.dependencies]
 sha2 = "0.11"
+# Draws a shown password with the device's own monospace font (Windows uses GDI).
+fontdue = "0.9.5"
+
+[target.'cfg(windows)'.dev-dependencies]
+# So the font drawing used on other platforms is tested here too.
+fontdue = "0.9.5"

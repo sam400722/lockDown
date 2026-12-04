@@ -8,6 +8,8 @@
 //! the page only handles its *path*, and Rust reads and writes the file itself.
 
 mod harden;
+#[cfg(target_os = "android")]
+mod phone;
 mod secure;
 
 use std::collections::HashMap;
@@ -54,8 +56,8 @@ fn kdf() -> Kdf {
 }
 
 /// Runs slow work (Argon2id and scrypt take a couple of seconds by design) off the UI thread.
-async fn blocking<T: Send + 'static>(app: AppHandle, f: impl FnOnce(&AppState) -> Res<T> + Send + 'static) -> Res<T> {
-    tauri::async_runtime::spawn_blocking(move || f(&app.state::<AppState>())).await.map_err(err)?
+async fn blocking<T: Send + 'static>(app: AppHandle, f: impl FnOnce(&AppState, &AppHandle) -> Res<T> + Send + 'static) -> Res<T> {
+    tauri::async_runtime::spawn_blocking(move || f(&app.state::<AppState>(), &app)).await.map_err(err)?
 }
 
 fn bak_path(path: &Path) -> PathBuf {
@@ -196,6 +198,66 @@ fn read_key_file(path: &Path) -> Res<KeyFile> {
     decode_key_file(&bytes).map_err(err)
 }
 
+// Where a key file is. Desktop: a path. Android: a `content://` link from the system's file picker or save sheet,
+// or `PHONE_COPY`, the phone's own Keystore-protected copy (phone.rs; PARANOID.md 2).
+
+/// The page's name for the phone's own copy of the key file.
+const PHONE_COPY: &str = "phone";
+/// The phone's copy of the key file, Keystore-encrypted, in the data folder (Android only).
+const PHONE_KEY_FILE: &str = "keyfile.phone";
+
+fn is_link(at: &str) -> bool {
+    at.starts_with("content://") || at.starts_with("file://")
+}
+
+/// Reads the key file wherever it is.
+fn load_key_file(app: &AppHandle, s: &AppState, at: &str) -> Res<KeyFile> {
+    #[cfg(target_os = "android")]
+    {
+        if at == PHONE_COPY {
+            return phone::load_key_file(app, &s.dir);
+        }
+        if is_link(at) {
+            return phone::read_link(app, at);
+        }
+    }
+    let _ = (app, s);
+    read_key_file(Path::new(at))
+}
+
+/// Writes a new key file where the user chose (never over an existing file on the desktop; on Android the save
+/// sheet has just made the empty file the link points to).
+fn store_new_key_file(app: &AppHandle, s: &AppState, at: &str, kf: &[u8; KEY_FILE_LEN]) -> Res<()> {
+    #[cfg(target_os = "android")]
+    if is_link(at) {
+        return phone::write_link(app, at, kf);
+    }
+    let _ = app;
+    write_key_file(&s.dir, Path::new(at), kf)
+}
+
+/// After a create, unlock or upgrade worked: the desktop remembers where the key file is; a phone keeps its own
+/// Keystore-protected copy, so later unlocks don't need the file.
+fn keep_key_file(app: &AppHandle, s: &AppState, at: &str, kf: &[u8; KEY_FILE_LEN]) -> Res<()> {
+    #[cfg(target_os = "android")]
+    {
+        if at != PHONE_COPY {
+            phone::store_key_file(app, &s.dir, kf)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        remember_key_file(&s.dir, Path::new(at), kf)
+    }
+}
+
+/// Where rollback record 3 can go: next to the key file, if it's a file in a folder (not a link or the phone copy).
+fn key_record_path(at: &str) -> Option<PathBuf> {
+    (!is_link(at) && at != PHONE_COPY).then(|| PathBuf::from(at))
+}
+
 /// Finds the key file: the remembered path if the file there still matches, otherwise any `*.ldkey` in the top
 /// folder of another drive (USB sticks and the like) whose fingerprint matches. Updates the memory when it finds
 /// it somewhere new.
@@ -293,7 +355,13 @@ fn status(s: State<AppState>) -> Status {
         version,
         unlocked: s.vault.lock().map(|g| g.is_some()).unwrap_or(false),
         mobile: cfg!(any(target_os = "android", target_os = "ios")),
-        key_file: if version >= 2 { find_key_file(&s.dir).map(|p| p.to_string_lossy().into_owned()) } else { None },
+        key_file: if version < 2 {
+            None
+        } else if cfg!(target_os = "android") {
+            s.dir.join(PHONE_KEY_FILE).exists().then(|| PHONE_COPY.to_string())
+        } else {
+            find_key_file(&s.dir).map(|p| p.to_string_lossy().into_owned())
+        },
         test_key_dir,
     }
 }
@@ -301,18 +369,17 @@ fn status(s: State<AppState>) -> Status {
 /// A new vault: makes the key file, saves it where the user chose, then creates and saves the vault.
 #[tauri::command]
 async fn create_vault(app: AppHandle, password_slot: String, key_file_path: String) -> Res<()> {
-    blocking(app, move |s| {
+    blocking(app, move |s, app| {
         let password = s.inputs.take(&password_slot)?;
         if s.path.exists() {
             return Err("a vault already exists".into());
         }
         let kf = new_key_file();
-        let kf_path = PathBuf::from(key_file_path);
-        write_key_file(&s.dir, &kf_path, &kf)?;
+        store_new_key_file(app, s, &key_file_path, &kf)?;
         let mut v = Vault::create(password.as_bytes(), &kf, kdf()).map_err(err)?;
-        *s.key_path.lock().map_err(err)? = Some(kf_path.clone());
+        *s.key_path.lock().map_err(err)? = key_record_path(&key_file_path);
         save(s, &mut v)?;
-        remember_key_file(&s.dir, &kf_path, &kf)?;
+        keep_key_file(app, s, &key_file_path, &kf)?;
         *s.vault.lock().map_err(err)? = Some(v);
         Ok(())
     })
@@ -322,24 +389,24 @@ async fn create_vault(app: AppHandle, password_slot: String, key_file_path: Stri
 #[tauri::command]
 /// Unlocks. Returns a notice for the user, if there is one (see [`check_rollback`]).
 async fn unlock(app: AppHandle, password_slot: String, key_file_path: String) -> Res<Option<String>> {
-    blocking(app, move |s| {
+    blocking(app, move |s, app| {
         let password = s.inputs.take(&password_slot)?;
         let bytes = std::fs::read(&s.path).map_err(err)?;
         // Version 2 (v0.2.0) opens here too; it is re-saved as version 3 straight away (needs_save).
         if file_version(&bytes).map_err(err)? < 2 {
             return Err("this vault needs upgrading first".into());
         }
-        let kf_path = PathBuf::from(key_file_path);
-        let kf = read_key_file(&kf_path)?;
+        let kf = load_key_file(app, s, &key_file_path)?;
         let mut v = Vault::open(&bytes, password.as_bytes(), &kf, kdf()).map_err(err)?;
-        let notice = check_rollback(&seen_files(s, Some(&kf_path)), &v)?;
-        *s.key_path.lock().map_err(err)? = Some(kf_path.clone());
+        let record = key_record_path(&key_file_path);
+        let notice = check_rollback(&seen_files(s, record.as_deref()), &v)?;
+        *s.key_path.lock().map_err(err)? = record.clone();
         if v.needs_save() {
             save(s, &mut v)?;
         } else {
-            record_seen(&seen_files(s, Some(&kf_path)), &v)?;
+            record_seen(&seen_files(s, record.as_deref()), &v)?;
         }
-        remember_key_file(&s.dir, &kf_path, &kf)?;
+        keep_key_file(app, s, &key_file_path, &kf)?;
         *s.vault.lock().map_err(err)? = Some(v);
         Ok(notice)
     })
@@ -351,7 +418,7 @@ async fn unlock(app: AppHandle, password_slot: String, key_file_path: String) ->
 /// without the key file is left.
 #[tauri::command]
 async fn upgrade_vault(app: AppHandle, password_slot: String, key_file_path: String) -> Res<Option<String>> {
-    blocking(app, move |s| {
+    blocking(app, move |s, app| {
         let password = s.inputs.take(&password_slot)?;
         let bytes = std::fs::read(&s.path).map_err(err)?;
         if file_version(&bytes).map_err(err)? != 1 {
@@ -362,15 +429,14 @@ async fn upgrade_vault(app: AppHandle, password_slot: String, key_file_path: Str
         let mut v = Vault::open(&bytes, password.as_bytes(), &kf, kdf()).map_err(err)?;
         // A v0.1 vault has no key file yet, so only the records on this PC can be checked.
         let notice = check_rollback(&seen_files(s, None), &v)?;
-        let kf_path = PathBuf::from(key_file_path);
-        write_key_file(&s.dir, &kf_path, &kf)?;
-        *s.key_path.lock().map_err(err)? = Some(kf_path.clone());
+        store_new_key_file(app, s, &key_file_path, &kf)?;
+        *s.key_path.lock().map_err(err)? = key_record_path(&key_file_path);
         save_replacing_backup(s, &mut v)?;
         let check = Vault::open(&std::fs::read(&s.path).map_err(err)?, password.as_bytes(), &kf, kdf()).map_err(err)?;
         if check.items().len() != v.items().len() || file_version(&std::fs::read(&s.path).map_err(err)?) != Ok(CURRENT_VERSION) {
             return Err("the upgraded vault didn't check out; nothing was lost, the backup is untouched".into());
         }
-        remember_key_file(&s.dir, &kf_path, &kf)?;
+        keep_key_file(app, s, &key_file_path, &kf)?;
         *s.vault.lock().map_err(err)? = Some(v);
         Ok(notice)
     })
@@ -419,13 +485,19 @@ fn set_aside(dir: &Path, path: &Path) -> Res<PathBuf> {
     if bak.exists() {
         std::fs::rename(&bak, folder.join(format!("{base}.lockdown.bak"))).map_err(err)?;
     }
+    // A phone's copy of the key file goes with its vault (it may be what opens it, if the password comes back).
+    let phone_copy = dir.join(PHONE_KEY_FILE);
+    if phone_copy.exists() {
+        std::fs::rename(&phone_copy, folder.join(format!("{base}.{PHONE_KEY_FILE}"))).map_err(err)?;
+    }
     Ok(folder)
 }
 
-/// Saves a second copy of the key file somewhere else (never over an existing file).
+/// Saves a second copy of the key file somewhere else (never over an existing file). On a phone this is how the
+/// key file gets off the phone: to Drive, a USB stick or another app, through the save sheet.
 #[tauri::command]
-fn save_key_file_copy(s: State<AppState>, path: String) -> Res<()> {
-    with_vault(&s, |v| write_key_file(&s.dir, Path::new(&path), &v.key_file()))
+fn save_key_file_copy(app: AppHandle, s: State<AppState>, path: String) -> Res<()> {
+    with_vault(&s, |v| store_new_key_file(&app, &s, &path, &v.key_file()))
 }
 
 /// Drops the unlocked vault; its keys, key file and items are wiped from memory as it goes.
@@ -442,7 +514,7 @@ fn lock(s: State<AppState>) {
 
 #[tauri::command]
 async fn change_password(app: AppHandle, current_slot: String, new_slot: String) -> Res<()> {
-    blocking(app, move |s| {
+    blocking(app, move |s, _app| {
         let (current, new) = (s.inputs.take(&current_slot)?, s.inputs.take(&new_slot)?);
         let bytes = std::fs::read(&s.path).map_err(err)?;
         with_vault(s, |v| {
@@ -606,7 +678,7 @@ fn secure_move(s: State<AppState>, from: String, to: String) -> Res<InputState> 
 /// the same key file as the vault, so importing needs it too.
 #[tauri::command]
 async fn export_vault(app: AppHandle, password_slot: String) -> Res<String> {
-    blocking(app, move |s| {
+    blocking(app, move |s, _app| {
         let password = s.inputs.take(&password_slot)?;
         with_vault(s, |v| Ok(B64.encode(v.export(password.as_bytes()).map_err(err)?)))
     })
@@ -615,7 +687,7 @@ async fn export_vault(app: AppHandle, password_slot: String) -> Res<String> {
 
 #[tauri::command]
 async fn import_vault(app: AppHandle, data: String, password_slot: String) -> Res<MergeReport> {
-    blocking(app, move |s| {
+    blocking(app, move |s, _app| {
         let password = s.inputs.take(&password_slot)?;
         let bytes = B64.decode(data).map_err(|_| "not a lockDown file".to_string())?;
         with_vault(s, |v| {
@@ -675,10 +747,14 @@ pub fn run() {
             eprintln!("lockDown: process hardening failed: {e}");
         }
     }
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
-        .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_clipboard_manager::init());
+    // The app's own Kotlin plugin: the key file's Keystore copy and sensitive copying (phone.rs).
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(phone::plugin());
+    builder
         .setup(|app| {
             #[allow(unused_mut)]
             let mut dir = app.path().app_data_dir()?;
@@ -832,6 +908,27 @@ mod tests {
         let reopened = open(&std::fs::read(&s.path).unwrap(), b"new password").unwrap();
         assert!(check_rollback(&seen_files(&s, Some(&key)), &reopened).is_ok());
         cleanup(&s, &key);
+    }
+
+    #[test]
+    fn starting_over_on_a_phone_takes_the_phone_copy_of_the_key_file_along() {
+        let (s, key) = state("reset-phone");
+        let mut v = Vault::create(b"pw", &KF, Kdf::TEST).unwrap();
+        save(&s, &mut v).unwrap();
+        std::fs::write(s.dir.join(PHONE_KEY_FILE), b"wrapped").unwrap();
+        let folder = set_aside(&s.dir, &s.path).unwrap();
+        assert!(!s.dir.join(PHONE_KEY_FILE).exists(), "the new vault gets its own key file");
+        let names: Vec<String> = std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        let vault = names.iter().find(|n| n.ends_with(".lockdown")).unwrap();
+        assert!(names.contains(&vault.replace(".lockdown", &format!(".{PHONE_KEY_FILE}"))), "kept next to its vault: {names:?}");
+        cleanup(&s, &key);
+    }
+
+    #[test]
+    fn the_third_rollback_record_only_goes_next_to_a_real_key_file() {
+        assert_eq!(key_record_path(r"E:\lockDown.ldkey"), Some(PathBuf::from(r"E:\lockDown.ldkey")));
+        assert_eq!(key_record_path("content://com.android.providers.downloads.documents/document/42"), None);
+        assert_eq!(key_record_path(PHONE_COPY), None);
     }
 
     #[test]

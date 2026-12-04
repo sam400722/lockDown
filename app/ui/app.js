@@ -134,6 +134,17 @@ function secureBox(input, slot = `box${++slotSeq}`, onChange = null) {
     if (((e.ctrlKey || e.metaKey) && k === "v") || (e.shiftKey && k === "insert")) { e.preventDefault(); if (whole()) send("clear"); send("paste"); }
     else if ((e.ctrlKey || e.metaKey) && "xczy".includes(k)) e.preventDefault();
   });
+  // Phone keyboards can put text in without an edit the page may stop (composition). Then take what got in, send
+  // it to Rust and put the dots back: on those keyboards a character or word does pass through the page briefly.
+  const absorb = () => {
+    const v = [...input.value], dots = v.filter((c) => c === "•").length, extra = v.filter((c) => c !== "•").join("");
+    if (!extra && dots === n) return;
+    if (dots < n) for (let i = dots; i < n; i++) send("back");
+    if (extra) send("insert", extra);
+    paint();
+  };
+  input.addEventListener("input", (e) => { if (!e.isComposing) absorb(); });
+  input.addEventListener("compositionend", absorb);
   for (const ev of ["contextmenu", "drop", "dragover"]) input.addEventListener(ev, (e) => e.preventDefault());
   const toEnd = () => { if (!whole()) input.setSelectionRange(n, n); };
   input.addEventListener("mouseup", toEnd); input.addEventListener("keyup", toEnd);
@@ -235,9 +246,14 @@ function showKeyFile() {
   const row = $("kfRow");
   row.classList.toggle("hidden", mode !== "unlock");
   row.classList.toggle("missing", !keyFilePath);
-  $("kfText").textContent = keyFilePath ? `Key file: ${shortPath(keyFilePath)}` : "Key file not found. Insert the USB stick with it, or browse to it.";
-  $("kfText").title = keyFilePath || "";
-  $("kfAgain").classList.toggle("hidden", !!keyFilePath);
+  $("kfText").textContent = keyFilePath === "phone" ? "Key file: kept on this phone"
+    : keyFilePath ? `Key file: ${st.mobile ? "picked" : shortPath(keyFilePath)}`
+    : st.mobile ? "This phone doesn't have the key file yet. Pick it once (from Downloads, Drive or a USB stick); the phone then keeps a protected copy."
+    : "Key file not found. Insert the USB stick with it, or browse to it.";
+  $("kfText").title = keyFilePath && keyFilePath !== "phone" ? keyFilePath : "";
+  $("kfBrowse").textContent = keyFilePath === "phone" ? "Use another" : st.mobile ? "Pick it" : "Browse";
+  // Phones have no USB drives to search again.
+  $("kfAgain").classList.toggle("hidden", !!keyFilePath || st.mobile);
 }
 $("kfBrowse").addEventListener("click", async (e) => {
   e.preventDefault();
@@ -299,8 +315,11 @@ async function pickNewKeyFilePath(name = "lockDown.ldkey") {
 
 /** Explains the key file, then asks where to save it. Resolves to the path, or null if the user backed out. */
 async function keyFileStep() {
-  const go = await ask(
-    "Next, lockDown makes your key file. Save it somewhere that isn't this computer's lockDown folder, ideally a " +
+  const go = await ask(st.mobile
+    ? "Next, lockDown makes your key file. Save it somewhere off this phone: Google Drive, your computer, a USB stick. " +
+      "This phone keeps its own protected copy, so unlocking here only needs your password, but your other devices " +
+      "need the file, and so does this vault if you lose the phone. If you lose every copy, the vault can't be opened."
+    : "Next, lockDown makes your key file. Save it somewhere that isn't this computer's lockDown folder, ideally a " +
     "USB stick. Every unlock needs your password and this file. If you lose every copy, the vault can't be opened.",
     { title: "Your key file", yes: "Continue", no: "Cancel", kind: "info" });
   return go ? pickNewKeyFilePath() : null;
@@ -340,7 +359,8 @@ $("lockForm").addEventListener("submit", async (e) => {
     }
     if (lastBits < 50 && !(await ask("This password is weak and could be guessed. Use it anyway?", { title: "Weak password" }))) return;
   }
-  if (mode === "unlock" && !keyFilePath) return ($("lockErr").textContent = "Insert the USB stick with your key file, or browse to it.");
+  if (mode === "unlock" && !keyFilePath) return ($("lockErr").textContent = st.mobile
+    ? "Pick your key file first. After this once, the phone keeps a protected copy." : "Insert the USB stick with your key file, or browse to it.");
   let kfPath = keyFilePath;
   if (mode !== "unlock") {
     kfPath = await keyFileStep();
@@ -667,6 +687,8 @@ function showShots() {
     : "lockDown is hidden from screenshots, screen recording and screen sharing (they see a black window).";
 }
 invoke("get_settings").then((s) => { allowShots = s.allowScreenshots; showShots(); });
+// Android always blocks screenshots of lockDown (FLAG_SECURE), so there's nothing to switch on a phone.
+invoke("status").then((s) => $("tpShots").classList.toggle("hidden", s.mobile));
 $("tpShots").addEventListener("click", async (e) => {
   e.preventDefault();
   const allow = !allowShots;

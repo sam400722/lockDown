@@ -139,13 +139,13 @@ mod imp {
         random_bytes(&mut nonce);
         let c = XChaCha20Poly1305::new_from_slice(key().as_ref()).expect("32-byte key");
         let mut out = nonce.to_vec();
-        out.extend(c.encrypt(XNonce::from_slice(&nonce), plain).expect("encrypt"));
+        out.extend(c.encrypt(&XNonce::try_from(&nonce[..]).expect("24 bytes"), plain).expect("encrypt"));
         out
     }
 
     pub fn unprotect(buf: &[u8]) -> Zeroizing<Vec<u8>> {
         let c = XChaCha20Poly1305::new_from_slice(key().as_ref()).expect("32-byte key");
-        Zeroizing::new(c.decrypt(XNonce::from_slice(&buf[..24]), &buf[24..]).expect("our own ciphertext"))
+        Zeroizing::new(c.decrypt(&XNonce::try_from(&buf[..24]).expect("24 bytes"), &buf[24..]).expect("our own ciphertext"))
     }
 }
 

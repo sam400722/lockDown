@@ -44,8 +44,12 @@ the v0.1 and v0.2 upgrades, sealed secrets in memory), `cargo test --release -p 
 rollback records, password boxes, drawing a password) and `python tests/e2e_desktop.py` (drives the real window
 and ends with the memory scan).
 
-**The Android app is still v0.1** (password only): it can't open v0.2 or v0.3 vaults or exports until it gets
-Paranoid too. Work on it waits until the desktop app is a solid base.
+**Android (v0.3, built, not yet tried on a phone):** the same app and vault format as the desktop. The key file is
+picked once with the system file picker (or saved through the save sheet when the vault is made on the phone),
+then kept in app storage encrypted under a non-exportable Android Keystore key (StrongBox if the phone has one),
+so unlocking on the phone needs only the password. Passwords are copied marked sensitive (hidden in Android 13+'s
+clipboard preview) and cleared after 30 s; a shown password is drawn in Rust with the phone's own font;
+screenshots are always blocked (`FLAG_SECURE`). Kotlin side: `gen/android/app/src/main/java/com/sam/lockdown/KeyStorePlugin.kt`.
 
 ## Look
 
@@ -70,7 +74,9 @@ license); the icons are drawn for lockDown. The redesign followed the checks in
   (including the one on the USB stick) gets an old copy past it; with no record at all, the app only warns.
 - **Old data can survive on the disk**: after a password change no *file* opens with the old password, but SSDs
   can keep old blocks.
-- The Android APK hasn't been tested on a real phone yet, and doesn't have Paranoid yet.
+- The Android APK hasn't been run on a phone or emulator yet. On the phone, the key file passes through the
+  Kotlin side (Java strings can't be wiped), and some keyboards may slip a character or word through the page
+  before Rust takes it.
 - The encryption is built from reviewed primitives, but this combination and its code have had no outside review.
   The security argument (PARANOID.md 8) is a sketch by the author, not a reviewed proof.
 
