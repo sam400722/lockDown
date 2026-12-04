@@ -1,0 +1,65 @@
+# Supply-chain check: every dependency in Cargo.lock against the RustSec advisory database.
+# Runs on every push and pull request, and once a day, because new advisories are published against versions we
+# already ship. A daily run that finds one opens an issue (or comments on the open one) so it gets noticed.
+# The app itself has no network code; this check lives here instead of in it.
+name: Supply-chain audit
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "17 6 * * *" # daily, 06:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      # Pinned to a commit, not a tag, so a moved tag can't swap in different code (v7.0.1).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --version 0.23.0 --locked
+
+      - name: Audit Cargo.lock
+        id: audit
+        # Fails on vulnerabilities and on yanked versions. Unmaintained and unsound warnings are listed in the
+        # summary without failing: see the README's audit notes for the ones that come in through Tauri.
+        run: |
+          set +e
+          cargo audit --deny yanked --color never > audit.txt 2>&1
+          status=$?
+          set -e
+          {
+            echo "## cargo audit"
+            echo
+            echo '```'
+            cat audit.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat audit.txt
+          exit $status
+
+      - name: Open or update an issue (daily run only)
+        if: failure() && steps.audit.outcome == 'failure' && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title="Supply-chain audit: a dependency has a security advisory"
+          body="$(printf 'The daily [cargo audit run](%s/%s/actions/runs/%s) found a problem.\n\n```\n%s\n```\n' \
+            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$(tail -c 60000 audit.txt)")"
+          existing="$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number')"
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi
