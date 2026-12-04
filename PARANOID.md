@@ -64,7 +64,9 @@ guessing the password alone gets an attacker nothing.
 **Why one portable key file rather than a key born in the phone's hardware:** a hardware-generated key can never
 leave the phone; that is the point of it. Since exports also require the key (7.3), the factor has to be a file
 that can exist on every device. Android still gets hardware protection, by keeping the file encrypted under a
-Keystore key.
+Keystore key. That key is made unusable while the phone is locked (`setUnlockedDeviceRequired`, Android 9+), so
+something running in the background on a locked phone can't unwrap the file. A key made before 0.4.1 keeps
+working as it was; Start over on the phone makes a new one.
 
 **Honest cost of `F`:** lose every copy of the key file and the vault and its exports are gone for good, the same
 as forgetting the password. The app tells the user to keep a second copy somewhere safe and separate from the

@@ -1,6 +1,7 @@
 package com.sam.lockdown
 
 import android.app.Activity
+import android.app.KeyguardManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -50,6 +51,10 @@ class KeyStorePlugin(private val activity: Activity) : Plugin(activity) {
             .setKeySize(256)
             .setRandomizedEncryptionRequired(true)
         if (strongBox && Build.VERSION.SDK_INT >= 28) spec.setIsStrongBoxBacked(true)
+        // Unusable while the phone is locked: something running in the background then can't unwrap the key file.
+        // lockDown only needs it when you unlock the vault, which you do on an unlocked phone. Applies to keys made
+        // from now on; a key made before keeps working as it was.
+        if (Build.VERSION.SDK_INT >= 28) spec.setUnlockedDeviceRequired(true)
         val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
         gen.init(spec.build())
         return gen.generateKey()
@@ -111,6 +116,7 @@ class KeyStorePlugin(private val activity: Activity) : Plugin(activity) {
             res.put("data", Base64.encodeToString(plain, Base64.NO_WRAP))
             invoke.resolve(res)
         } catch (e: Exception) {
+            if (phoneLocked()) return invoke.reject("unlock your phone first: the key file can't be opened while it's locked")
             invoke.reject("the phone's copy of the key file can't be opened: ${e.message}")
         } finally {
             plain?.fill(0)
@@ -155,6 +161,9 @@ class KeyStorePlugin(private val activity: Activity) : Plugin(activity) {
             }
         }
     }
+
+    private fun phoneLocked(): Boolean =
+        (activity.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isDeviceLocked
 
     private fun clipboard() = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
 }

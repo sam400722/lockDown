@@ -117,8 +117,8 @@ from Windows:
 
  the same app and vault format as the desktop. The key file is
 picked once with the system file picker (or saved through the save sheet when the vault is made on the phone),
-then kept in app storage encrypted under a non-exportable Android Keystore key (StrongBox if the phone has one),
-so unlocking on the phone needs only the password. Passwords are copied marked sensitive (hidden in Android 13+'s
+then kept in app storage encrypted under a non-exportable Android Keystore key (StrongBox if the phone has one)
+that refuses to work while the phone is locked, so unlocking on the phone needs only the password. Passwords are copied marked sensitive (hidden in Android 13+'s
 clipboard preview) and cleared after 30 s; a shown password is drawn in Rust with the phone's own font;
 screenshots are always blocked (`FLAG_SECURE`). Kotlin side: `gen/android/app/src/main/java/com/sam/lockdown/KeyStorePlugin.kt`.
 
