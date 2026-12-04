@@ -221,7 +221,7 @@ async function showLock() {
   const creating = mode === "create";
   $("forgot").classList.toggle("hidden", creating);
   // Linux on X11: every program can read the keyboard, so say so where the master password is typed.
-  $("x11Warn").classList.toggle("hidden", !st.x11);
+  $("x11Warn").classList.toggle("hidden", !st.x11 || localStorage.getItem("x11WarnHidden") === "1");
   keyFilePath = st.keyFile || null;
   setTitle(creating ? "New vault" : mode === "upgrade" ? "Upgrade" : "Locked");
   $("pw2Row").classList.toggle("hidden", !creating);
@@ -279,6 +279,12 @@ $("kfAgain").addEventListener("click", async (e) => {
 });
 // Starting over: with the password forgotten or every key file lost, nothing can open the vault, so the way on is
 // a new one. Rust moves the old vault into "old vaults" (still encrypted) rather than destroying it.
+// The X11 warning can be dismissed for good (kept in the page's own storage on this computer).
+$("x11Hide").addEventListener("click", (e) => {
+  e.preventDefault();
+  localStorage.setItem("x11WarnHidden", "1");
+  $("x11Warn").classList.add("hidden");
+});
 $("forgot").addEventListener("click", (e) => {
   e.preventDefault();
   const word = h("input", { type: "text", class: "resetWord", autocomplete: "off", spellcheck: "false", "aria-label": "Type DELETE to confirm" });
