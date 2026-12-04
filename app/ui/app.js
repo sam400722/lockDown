@@ -514,6 +514,8 @@ function errText(e) { const t = String(e); return t.charAt(0).toUpperCase() + t.
 
 // ------------------------------------------------------------------ vault: list
 async function showVault() {
+  // The screenshot setting lives in the vault, so it's only known once it's open.
+  invoke("get_settings").then((s) => { allowShots = s.allowScreenshots; showShots(); }).catch(() => {});
   $("lockScreen").classList.add("hidden"); $("vaultScreen").classList.remove("hidden");
   emptyDetail("Pick an item on the left, or make a new one.");
   await refresh();

@@ -35,6 +35,20 @@ pub fn can_exclude_from_capture() -> bool {
     cfg!(windows)
 }
 
+/// Windows: drops the environment variables that would let another program change WebView2's browser (a DevTools
+/// port into the page, a different browser build). Call first thing, before any thread is started.
+#[cfg(all(windows, not(debug_assertions)))]
+pub use imp::scrub_environment;
+
+/// Windows: the process mitigations (no global hooks or AppInit DLLs, Microsoft-signed DLLs only, no DLLs from
+/// shares or sandboxed files, crash reports without the heap). Returns the names of any that failed.
+#[cfg(windows)]
+pub use imp::mitigations;
+
+/// Windows: gives WebView2's processes (the page lives in them) the same access list as lockDown's own process.
+#[cfg(windows)]
+pub use imp::protect_children;
+
 /// Windows: makes a file or folder readable and writable only by the user (see `imp::private_path`). Unix uses
 /// file modes instead (lib.rs `make_private`).
 #[cfg(windows)]
@@ -56,10 +70,17 @@ mod imp {
         TokenUser, WinCreatorOwnerRightsSid, ACL, ACL_REVISION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
         OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION, PSID, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER,
     };
-    use windows_sys::Win32::System::LibraryLoader::SetDllDirectoryW;
-    use windows_sys::Win32::Storage::FileSystem::{SetSearchPathMode, FILE_ALL_ACCESS, READ_CONTROL};
+    use windows_sys::Win32::Foundation::{FILETIME, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{SetSearchPathMode, FILE_ALL_ACCESS, READ_CONTROL, WRITE_DAC};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::ErrorReporting::{WerSetFlags, WER_FAULT_REPORTING_FLAG_NOHEAP};
+    use windows_sys::Win32::System::LibraryLoader::{SetDefaultDllDirectories, SetDllDirectoryW, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS};
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, OpenProcess, OpenProcessToken, ProcessExtensionPointDisablePolicy,
+        ProcessImageLoadPolicy, ProcessSignaturePolicy, SetProcessMitigationPolicy, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
     };
     use windows_sys::Win32::System::WindowsProgramming::BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE;
     use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
@@ -124,6 +145,11 @@ mod imp {
     }
 
     pub fn protect_process() -> Result<(), String> {
+        protect(unsafe { GetCurrentProcess() })
+    }
+
+    /// Gives a process (ours, or one of the WebView2 processes we started) the access list described at the top.
+    fn protect(process: HANDLE) -> Result<(), String> {
         unsafe {
             // The user's SID, from our own token.
             let tu = token_user()?;
@@ -151,7 +177,7 @@ mod imp {
                 return Err("can't build the access list".into());
             }
             let r = SetSecurityInfo(
-                GetCurrentProcess(),
+                process,
                 SE_KERNEL_OBJECT,
                 DACL_SECURITY_INFORMATION,
                 std::ptr::null_mut(),
@@ -171,7 +197,151 @@ mod imp {
             // An empty string takes the current folder out of the DLL search order.
             SetDllDirectoryW([0u16].as_ptr());
             SetSearchPathMode(BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE);
+            // DLLs loaded by name come only from the app's folder and System32: not from the folders in PATH, which
+            // programs running as the user can often write to (a planted DLL named like one Windows looks for).
+            SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
         }
+    }
+
+    /// The environment variables through which WebView2 lets whoever starts the app change its browser: open a
+    /// DevTools port into the page (`ADDITIONAL_BROWSER_ARGUMENTS`), run a different browser build
+    /// (`BROWSER_EXECUTABLE_FOLDER`), or keep its data elsewhere. Any program running as the user can set these for
+    /// every later start (HKCU\Environment), so release builds drop them before the window is made. The same settings
+    /// in the registry live under HKCU\Software\Policies, which only an administrator can write.
+    #[cfg_attr(all(debug_assertions, not(test)), allow(dead_code))]
+    pub const WEBVIEW2_OVERRIDES: &[&str] = &[
+        "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+        "WEBVIEW2_BROWSER_EXECUTABLE_FOLDER",
+        "WEBVIEW2_USER_DATA_FOLDER",
+        "WEBVIEW2_RELEASE_CHANNEL_PREFERENCE",
+        "WEBVIEW2_CHANNEL_SEARCH_KIND",
+        "WEBVIEW2_PIPE_FOR_SCRIPT_DEBUGGER",
+        "WEBVIEW2_WAIT_FOR_SCRIPT_DEBUGGER",
+    ];
+
+    #[cfg_attr(debug_assertions, allow(dead_code))]
+    pub fn scrub_environment() {
+        for name in WEBVIEW2_OVERRIDES {
+            // Safety: called first thing in main, before any other thread exists.
+            unsafe { std::env::remove_var(name) };
+        }
+    }
+
+    /// Windows' own exploit mitigations for this process, set once at start-up. Each blocks a way code gets into a
+    /// process without needing to open it (which the access list already stops):
+    /// - extension points off: no global window hooks (`SetWindowsHookEx`, the classic keylogger and injection
+    ///   route), AppInit DLLs, Winsock LSPs or legacy IMEs load into lockDown;
+    /// - only Microsoft-signed DLLs load from now on, so a planted or injected DLL is refused even if something
+    ///   tries to load it (lockDown is one exe; WebView2's own DLL is Microsoft's);
+    /// - no DLLs from network shares or from low-integrity (sandboxed, downloaded) files, and System32 first;
+    /// - crash reports leave the heap out, so a crash dump doesn't carry the vault's memory.
+    ///
+    /// Returns the ones that failed (an older Windows without one, say); the others still apply.
+    pub fn mitigations() -> Vec<&'static str> {
+        let mut failed = vec![];
+        let set = |policy, flags: u32| unsafe { SetProcessMitigationPolicy(policy, (&flags as *const u32).cast(), 4) != 0 };
+        // Bit 0 of each: DisableExtensionPoints, MicrosoftSignedOnly.
+        if !set(ProcessExtensionPointDisablePolicy, 1) {
+            failed.push("extension points");
+        }
+        // NoRemoteImages | NoLowMandatoryLabelImages | PreferSystem32Images
+        if !set(ProcessImageLoadPolicy, 0b111) {
+            failed.push("image load");
+        }
+        if !set(ProcessSignaturePolicy, 1) {
+            failed.push("signed DLLs only");
+        }
+        if unsafe { WerSetFlags(WER_FAULT_REPORTING_FLAG_NOHEAP) } < 0 {
+            failed.push("crash reports without heap");
+        }
+        failed
+    }
+
+    /// WebView2's processes (the browser, the page's renderer, GPU and utility processes) are started by lockDown
+    /// but don't get its access list, and the renderer holds the page: item titles, usernames and notes as text.
+    /// A thread gives each new one the same access list as soon as it appears (Chromium starts more as it goes).
+    /// They keep the handles they got when they were made, so WebView2 itself still works; other programs
+    /// running as the user, crash handlers included, can no longer read them.
+    pub fn protect_children() {
+        std::thread::spawn(|| {
+            let me = unsafe { GetCurrentProcessId() };
+            let mut done: std::collections::HashSet<(u32, u64)> = Default::default();
+            loop {
+                for (pid, created) in descendants(me) {
+                    if done.contains(&(pid, created)) {
+                        continue;
+                    }
+                    unsafe {
+                        let h = OpenProcess(WRITE_DAC | READ_CONTROL | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                        if h.is_null() {
+                            continue; // gone already, or not ours to change
+                        }
+                        // Same process as listed (a PID can be reused): check its start time.
+                        if start_time(h) == Some(created) && protect(h).is_ok() {
+                            done.insert((pid, created));
+                        }
+                        CloseHandle(h);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        });
+    }
+
+    fn start_time(h: HANDLE) -> Option<u64> {
+        let z = || FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut c, mut e, mut k, mut u) = (z(), z(), z(), z());
+        if unsafe { GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) } == 0 {
+            return None;
+        }
+        Some(((c.dwHighDateTime as u64) << 32) | c.dwLowDateTime as u64)
+    }
+
+    /// Every process started by `root`, directly or further down, with its start time. A process only counts if it
+    /// started after its parent, so one left over from an earlier process with a reused PID isn't taken in.
+    pub fn descendants(root: u32) -> Vec<(u32, u64)> {
+        let mut all = vec![];
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap == INVALID_HANDLE_VALUE {
+                return vec![];
+            }
+            let mut e: PROCESSENTRY32W = std::mem::zeroed();
+            e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            if Process32FirstW(snap, &mut e) != 0 {
+                loop {
+                    all.push((e.th32ProcessID, e.th32ParentProcessID));
+                    if Process32NextW(snap, &mut e) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+        }
+        let started = |pid: u32| unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return None;
+            }
+            let t = start_time(h);
+            CloseHandle(h);
+            t
+        };
+        let mut out = vec![];
+        let mut frontier = vec![(root, started(root).unwrap_or(0))];
+        while let Some((parent, parent_start)) = frontier.pop() {
+            for &(pid, ppid) in &all {
+                if ppid == parent && pid != parent && pid != 0 {
+                    if let Some(t) = started(pid) {
+                        if t >= parent_start && !out.iter().any(|&(p, _)| p == pid) {
+                            out.push((pid, t));
+                            frontier.push((pid, t));
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     pub fn exclude_from_capture(window: &tauri::WebviewWindow, on: bool) -> Result<(), String> {
@@ -248,6 +418,77 @@ mod tests {
             assert!(!can_open(r), "another program could still {name}");
         }
         assert!(can_open(super::imp::USER_RIGHTS), "seeing it run, waiting for it and ending it still work");
+    }
+
+    fn can_open_pid(pid: u32, rights: u32) -> bool {
+        unsafe {
+            let h = OpenProcess(rights, 0, pid);
+            if h.is_null() {
+                return false;
+            }
+            CloseHandle(h);
+            true
+        }
+    }
+
+    /// Processes this one starts (WebView2's, in the app) get the same access list soon after they appear.
+    #[test]
+    fn child_processes_are_shut_out_too() {
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        assert!(can_open_pid(pid, PROCESS_VM_READ), "a fresh child is readable (else this test proves nothing)");
+        let me = unsafe { GetCurrentProcessId() };
+        assert!(super::imp::descendants(me).iter().any(|&(p, _)| p == pid), "found as a child");
+        super::protect_children();
+        let mut shut = false;
+        for _ in 0..40 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if !can_open_pid(pid, PROCESS_VM_READ) {
+                shut = true;
+                break;
+            }
+        }
+        assert!(shut, "the child's memory is still readable by other programs");
+        assert!(!can_open_pid(pid, PROCESS_CREATE_THREAD | PROCESS_VM_WRITE));
+        assert!(can_open_pid(pid, super::imp::USER_RIGHTS));
+        // Our own handle from starting it still has every right, so ending it works.
+        child.kill().unwrap();
+        let _ = child.wait();
+    }
+
+    /// The variables that would let another program open a DevTools port into the page, or swap WebView2's browser.
+    #[test]
+    fn webview2_overrides_are_dropped() {
+        for name in super::imp::WEBVIEW2_OVERRIDES {
+            unsafe { std::env::set_var(name, "--remote-debugging-port=9999") };
+        }
+        super::imp::scrub_environment();
+        for name in super::imp::WEBVIEW2_OVERRIDES {
+            assert!(std::env::var_os(name).is_none(), "{name} survived");
+        }
+    }
+
+    /// After the mitigations, an unsigned DLL is refused even when loaded on purpose (as an injected one would be).
+    #[test]
+    fn only_microsoft_signed_dlls_load_after_the_mitigations() {
+        use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+        // An unsigned DLL: this crate's own build output, when it's there.
+        let exe = std::env::current_exe().unwrap();
+        let Some(dll) = exe.ancestors().map(|d| d.join("lockdown_lib.dll")).find(|p| p.exists()) else {
+            eprintln!("no unsigned DLL to try; skipped");
+            return;
+        };
+        let failed = super::mitigations();
+        assert!(failed.is_empty(), "mitigations not applied: {failed:?}");
+        let w: Vec<u16> = dll.as_os_str().to_string_lossy().encode_utf16().chain([0]).collect();
+        assert!(unsafe { LoadLibraryW(w.as_ptr()) }.is_null(), "an unsigned DLL loaded: {}", dll.display());
+        // Windows' own still load.
+        let k: Vec<u16> = "dbghelp.dll".encode_utf16().chain([0]).collect();
+        assert!(!unsafe { LoadLibraryW(k.as_ptr()) }.is_null(), "a Windows DLL was refused");
     }
 }
 

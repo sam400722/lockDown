@@ -100,9 +100,14 @@ That's the same reason as `install-system` on Linux. For you only, it goes in yo
 - **Everything lockDown writes is yours alone:** the vault, its records and settings, and exports and key files
   wherever you save them, get an access list with only your account on it (Windows), or mode 0600 (Linux). Other
   accounts on the PC can't read them. A FAT-formatted USB stick has no permissions to set.
-- **Other programs can't read lockDown's memory or inject code into it** (they can only see it running and end it),
-  DLLs aren't loaded from the current folder, and the window is **hidden from screenshots and screen sharing**
-  (Tools > "Allow screenshots" to turn that off). An administrator can still get past the first.
+- **Other programs can't read lockDown's memory or inject code into it** (they can only see it running and end it).
+  That covers WebView2's processes too, where the page with your titles, usernames and notes lives. Windows' exploit
+  mitigations are on: only Microsoft-signed DLLs load, with no global hooks or AppInit DLLs and nothing from PATH
+  folders or the current folder. Crash reports leave the memory out. Environment variables can't open a DevTools
+  port into the page. An administrator can still get past all this.
+- The window is **hidden from screenshots and screen sharing** while locked, and while unlocked unless you allow it
+  (Security > "Allow screenshots"). That choice is kept inside the encrypted vault, so another program can't switch
+  it off by editing a settings file.
 - **Forgot the password or lost the key file?** "Start over" on the lock screen moves the old vault into
   `old vaults/` (still encrypted) and lets you create a new one.
 - No network code. Everything stays on the device.

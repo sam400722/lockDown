@@ -259,7 +259,7 @@ fn an_old_copy_of_the_vault_is_caught() {
 
 fn v1_data() -> VaultData {
     let (v, _) = sample();
-    VaultData { items: v.plain_data().items.clone(), vault_id: String::new(), generation: 7, alias_domain: String::new() }
+    { let mut d = VaultData::default(); d.items = v.plain_data().items.clone(); d.generation = 7; d }
 }
 
 #[test]
@@ -419,7 +419,7 @@ fn exports_get_their_own_id_and_keys() {
 fn write_v1_fixture() {
     let path = std::env::var("LOCKDOWN_V1_FIXTURE").expect("set LOCKDOWN_V1_FIXTURE");
     let pw = std::env::var("LOCKDOWN_V1_PASSWORD").expect("set LOCKDOWN_V1_PASSWORD");
-    let data = VaultData { items: vec![login("Old Bank", "old-secret-pw")], vault_id: String::new(), generation: 3, alias_domain: String::new() };
+    let mut data = VaultData::default(); data.items = vec![login("Old Bank", "old-secret-pw")]; data.generation = 3;
     std::fs::write(path, legacy::write_v1(&data, pw.as_bytes(), KdfParams::TEST)).unwrap();
 }
 
@@ -464,6 +464,25 @@ fn aliases_are_random_well_formed_and_need_a_domain() {
 
     let many: std::collections::HashSet<String> = (0..200).map(|_| generate_alias("me.anonaddy.com").unwrap()).collect();
     assert_eq!(many.len(), 200, "aliases repeat");
+}
+
+#[test]
+fn the_screenshot_setting_is_inside_the_encrypted_body() {
+    let (mut v, _) = sample();
+    assert!(!v.allow_screenshots(), "off unless turned on");
+    let before = v.to_bytes();
+    v.set_allow_screenshots(true);
+    let bytes = v.to_bytes();
+    assert!(open(&bytes, PW).unwrap().allow_screenshots(), "saved");
+    // Tampering with the file to turn it on is caught like any other edit.
+    let mut forged = before.clone();
+    let n = forged.len();
+    forged[n - 40] ^= 1;
+    assert!(open(&forged, PW).is_err());
+    // Exports don't carry it: each vault decides for itself.
+    let mut fresh = Vault::create(b"another device", &KF, T).unwrap();
+    fresh.import(&v.export(b"transfer pw").unwrap(), b"transfer pw").unwrap();
+    assert!(!fresh.allow_screenshots());
 }
 
 #[test]

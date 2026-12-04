@@ -587,6 +587,7 @@ async fn create_vault(app: AppHandle, password_slot: String, key_file_path: Stri
         keep_key_file(app, s, &key_file_path, &kf)?;
         *s.vault.lock().map_err(err)? = Some(v);
         set_lock_at(s, IDLE_SECS);
+        apply_capture_guard(app, s);
         // The password was typed seconds ago: the key file copy and recovery words offered next don't ask again.
         grant_confirmed(s, 120)?;
         Ok(())
@@ -684,6 +685,7 @@ async fn unlock(app: AppHandle, password_slot: String, key_file_path: String) ->
         keep_key_file(app, s, &key_file_path, &kf)?;
         *s.vault.lock().map_err(err)? = Some(v);
         set_lock_at(s, IDLE_SECS);
+        apply_capture_guard(app, s);
         Ok(notice)
     })
     .await
@@ -715,6 +717,7 @@ async fn upgrade_vault(app: AppHandle, password_slot: String, key_file_path: Str
         keep_key_file(app, s, &key_file_path, &kf)?;
         *s.vault.lock().map_err(err)? = Some(v);
         set_lock_at(s, IDLE_SECS);
+        apply_capture_guard(app, s);
         grant_confirmed(s, 120)?;
         Ok(notice)
     })
@@ -852,6 +855,7 @@ fn lock_now(app: &AppHandle, s: &AppState) {
         *c = None;
     }
     s.inputs.clear_all();
+    apply_capture_guard(app, s);
 }
 
 /// Checks the master password again (the full Argon2id + scrypt work, against the saved vault and the key file
@@ -1174,34 +1178,44 @@ async fn import_vault(app: AppHandle, path: String, password_slot: String) -> Re
 
 // ---------------------------------------------------------------------------------------------- settings
 
-/// Settings kept in `settings.json` in the data folder. Not secret.
-#[derive(Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
+/// Settings. The one there is lives in the encrypted vault, not in a file next to it (core `allow_screenshots`): a
+/// settings file can be edited by any program running as the user, which would switch screenshot protection off
+/// behind the user's back. (Versions up to 0.4.1 kept it in `settings.json`; that file is now ignored.)
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
 struct Settings {
-    /// Let screenshots, screen recording and screen sharing see the window. Off: it shows as black to them.
+    /// Let screenshots, screen recording and screen sharing see the unlocked window. Off: it shows as black to them.
     allow_screenshots: bool,
 }
 
-fn settings_path(dir: &Path) -> PathBuf {
-    dir.join("settings.json")
-}
-
-fn read_settings(dir: &Path) -> Settings {
-    read_capped(&settings_path(dir), MAX_SMALL_FILE).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+/// Hides the window from capture while locked, and follows the vault's setting while it's open.
+fn apply_capture_guard(app: &AppHandle, s: &AppState) {
+    let allow = s.vault.lock().ok().and_then(|g| g.as_ref().map(|v| v.allow_screenshots())).unwrap_or(false);
+    // On the window's own thread: this is called from worker threads too (unlock, the idle and sleep watchers).
+    let h = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(w) = h.get_webview_window("main") {
+            if let Err(e) = harden::exclude_from_capture(&w, !allow) {
+                eprintln!("lockDown: screenshot protection: {e}");
+            }
+        }
+    });
 }
 
 #[tauri::command]
 fn get_settings(s: State<AppState>) -> Settings {
-    read_settings(&s.dir)
+    let allow = s.vault.lock().ok().and_then(|g| g.as_ref().map(|v| v.allow_screenshots())).unwrap_or(false);
+    Settings { allow_screenshots: allow }
 }
 
 #[tauri::command]
 fn set_allow_screenshots(app: AppHandle, s: State<AppState>, allow: bool) -> Res<()> {
-    let window = app.get_webview_window("main").ok_or("no window")?;
-    harden::exclude_from_capture(&window, !allow)?;
-    let mut settings = read_settings(&s.dir);
-    settings.allow_screenshots = allow;
-    write_private(&settings_path(&s.dir), &serde_json::to_vec(&settings).map_err(err)?).map_err(err)
+    with_vault(&s, |v| {
+        v.set_allow_screenshots(allow);
+        save(&s, v)
+    })?;
+    apply_capture_guard(&app, &s);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------- start
@@ -1235,7 +1249,15 @@ fn linux_state_dir(identifier: &str) -> Option<PathBuf> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Release builds: no other program gets to change WebView2's browser through environment variables (harden.rs).
+    // Debug builds keep them: the end-to-end test and the screenshot script drive the page through a DevTools port.
+    #[cfg(all(windows, not(debug_assertions)))]
+    harden::scrub_environment();
     harden::safe_dll_search();
+    #[cfg(windows)]
+    for failed in harden::mitigations() {
+        eprintln!("lockDown: process mitigation not available: {failed}");
+    }
     // Other programs running as the user can't read lockDown's memory or inject into it (harden.rs). Debug
     // builds under test can leave it off, so the end-to-end test can scan the memory for leaked passwords.
     #[cfg(debug_assertions)]
@@ -1246,6 +1268,9 @@ pub fn run() {
         if let Err(e) = harden::protect_process() {
             eprintln!("lockDown: process hardening failed: {e}");
         }
+        // The page lives in WebView2's own processes: they get the same access list as they appear.
+        #[cfg(windows)]
+        harden::protect_children();
     }
     let builder = tauri::Builder::default()
         .plugin(navigation_guard())
@@ -1289,8 +1314,9 @@ pub fn run() {
             std::fs::create_dir_all(&local_dir)?;
             make_folder_private(&dir);
             make_folder_private(&local_dir);
+            // Locked at start: hidden from capture until a vault that allows it is open.
             if let Some(w) = app.get_webview_window("main") {
-                if let Err(e) = harden::exclude_from_capture(&w, !read_settings(&dir).allow_screenshots) {
+                if let Err(e) = harden::exclude_from_capture(&w, true) {
                     eprintln!("lockDown: screenshot protection: {e}");
                 }
             }

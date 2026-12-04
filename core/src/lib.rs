@@ -158,6 +158,16 @@ pub struct VaultData {
     /// never uses aliases is written exactly as before.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub alias_domain: String,
+    /// Screenshots, screen recording and screen sharing may see the unlocked window (Windows hides it from them
+    /// otherwise). Kept in the encrypted, authenticated body, not a settings file, so another program can't quietly
+    /// switch the protection off (the KeePass CVE-2023-24055 kind of attack: a config file edited behind the user's
+    /// back). Left out of the file while off. Not carried by exports: each vault decides for itself.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_screenshots: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// What a device remembers about the newest copy of a vault it has opened, for [`Vault::check_rollback`].
@@ -273,7 +283,8 @@ fn protect_roots(r: Roots) -> Protected {
 impl Vault {
     /// A new, empty vault under `password` and `key_file`.
     pub fn create(password: &[u8], key_file: &[u8; KEY_FILE_LEN], kdf: Kdf) -> Result<Vault, Error> {
-        let data = VaultData { items: Vec::new(), vault_id: new_id(), generation: 0, alias_domain: String::new() };
+        let mut data = VaultData::default();
+        data.vault_id = new_id();
         Vault::with_data(password, key_file, kdf, data)
     }
 
@@ -521,6 +532,16 @@ impl Vault {
         Ok(d)
     }
 
+    /// Whether screenshots may see the unlocked window (see [`VaultData::allow_screenshots`]).
+    pub fn allow_screenshots(&self) -> bool {
+        self.data.allow_screenshots
+    }
+
+    /// Changes it; saved with the next save.
+    pub fn set_allow_screenshots(&mut self, allow: bool) {
+        self.data.allow_screenshots = allow;
+    }
+
     /// Deletes an item, wiping its contents and keeping only a tombstone.
     pub fn delete(&mut self, id: &str) -> Result<(), Error> {
         let slot = self.data.items.iter_mut().find(|i| i.id == id && !i.deleted).ok_or(Error::NotFound)?;
@@ -542,6 +563,7 @@ impl Vault {
             vault_id: new_id(),
             generation: 0,
             alias_domain: self.data.alias_domain.clone(),
+            allow_screenshots: false,
         };
         Ok(Vault::with_data(password, &self.key_file(), self.kdf, data)?.to_bytes())
     }
