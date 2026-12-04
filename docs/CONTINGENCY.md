@@ -154,11 +154,6 @@ This covers the Android release key (the keystore outside the repo) and the mini
 ## Getting ready (do these now, so the plans above work)
 
 - [x] Turn on Dependabot alerts and private vulnerability reporting in the repo settings (4 Dec 2026).
-- [ ] Keep an offline copy of both signing keys (an encrypted USB stick, not this PC). Without it, a lost key means
-      users can't update the Android app.
-- [ ] Add `cargo deny` (or `cargo vet`) to CI. It would check licences, ban known-bad crates, and flag duplicate or
-      unexpected sources, which makes a swapped crate stand out.
-- [ ] Make release builds reproducible, so anyone can check that a download matches the source.
 - [ ] Remind users in the README to keep a current export and their recovery words, so starting over (Case D) never
       loses data.
 
