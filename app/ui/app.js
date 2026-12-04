@@ -222,6 +222,9 @@ async function showLock() {
   $("forgot").classList.toggle("hidden", creating);
   // Linux on X11: every program can read the keyboard, so say so where the master password is typed.
   $("x11Warn").classList.toggle("hidden", !st.x11 || localStorage.getItem("x11WarnHidden") === "1");
+  // Code forced into lockDown at start: always shown, it can't be dismissed.
+  $("injectWarn").classList.toggle("hidden", !st.injected);
+  $("ptraceWarn").classList.toggle("hidden", !st.ptraceOpen || localStorage.getItem("ptraceWarnHidden") === "1");
   keyFilePath = st.keyFile || null;
   setTitle(creating ? "New vault" : mode === "upgrade" ? "Upgrade" : "Locked");
   $("pw2Row").classList.toggle("hidden", !creating);
@@ -284,6 +287,11 @@ $("x11Hide").addEventListener("click", (e) => {
   e.preventDefault();
   localStorage.setItem("x11WarnHidden", "1");
   $("x11Warn").classList.add("hidden");
+});
+$("ptraceHide").addEventListener("click", (e) => {
+  e.preventDefault();
+  localStorage.setItem("ptraceWarnHidden", "1");
+  $("ptraceWarn").classList.add("hidden");
 });
 $("forgot").addEventListener("click", (e) => {
   e.preventDefault();

@@ -546,6 +546,10 @@ struct Status {
     capture_guard: bool,
     /// Linux: the window runs on X11 (an X11 session, or XWayland), where any program can read every keystroke.
     x11: bool,
+    /// Linux: code was forced into lockDown at start (`LD_PRELOAD` that survived a fresh start).
+    injected: bool,
+    /// Linux: other programs running as the user can read the page's process (Yama `ptrace_scope` is 0).
+    ptrace_open: bool,
     /// Where the key file was found, if it was.
     key_file: Option<String>,
     /// Debug builds only: a folder where tests have the key file made without the save dialog.
@@ -560,6 +564,22 @@ fn on_x11() -> bool {
     #[cfg(target_os = "linux")]
     {
         x11_from(std::env::var("WAYLAND_DISPLAY").ok().as_deref(), std::env::var("GDK_BACKEND").ok().as_deref())
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+/// Linux: a library forced in with `LD_PRELOAD` (or `LD_AUDIT`) was still in lockDown after it started again
+/// without it, so something is deliberately putting code into it. Set once at start-up.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+static INJECTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Linux: other programs running as the user can read the web process (Yama `ptrace_scope` 0), see
+/// harden.rs `linux_start::web_process_readable`.
+fn web_process_readable() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        harden::linux_start::web_process_readable()
     }
     #[cfg(not(target_os = "linux"))]
     false
@@ -586,6 +606,8 @@ fn status(s: State<AppState>) -> Status {
         mobile: cfg!(any(target_os = "android", target_os = "ios")),
         capture_guard: harden::can_exclude_from_capture(),
         x11: on_x11(),
+        injected: INJECTED.get().copied().unwrap_or(false),
+        ptrace_open: web_process_readable(),
         key_file: if version < 2 {
             None
         } else if cfg!(target_os = "android") {
@@ -1279,6 +1301,12 @@ pub fn run() {
     // Debug builds keep them: the end-to-end test and the screenshot script drive the page through a DevTools port.
     #[cfg(all(windows, not(debug_assertions)))]
     harden::scrub_environment();
+    // Linux, release builds: the same for WebKitGTK, GTK, GStreamer and the system loader; starts again without
+    // LD_PRELOAD and friends if they were set (harden.rs `linux_start`).
+    #[cfg(all(target_os = "linux", not(debug_assertions)))]
+    if harden::linux_start::scrub_and_restart() {
+        let _ = INJECTED.set(true);
+    }
     harden::safe_dll_search();
     #[cfg(windows)]
     for failed in harden::mitigations() {

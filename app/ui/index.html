@@ -64,10 +64,21 @@
             </div>
           </form>
           <a href="#" id="forgot" class="forgot hidden">Forgot your password or lost the key file?</a>
+          <div class="lockWarns">
+          <p id="injectWarn" class="x11Warn hidden" role="alert"><b>Another program put its code into lockDown.</b>
+            A library set with LD_PRELOAD was still loaded after lockDown restarted without it, and it can read your
+            master password as you type. Don't unlock here: look for LD_PRELOAD in ~/.profile,
+            ~/.config/environment.d and the lockDown launcher first.</p>
           <p id="x11Warn" class="x11Warn hidden" role="note"><b>Your keystrokes can be read by other programs here.</b>
             This desktop runs on X11, which lets any program record what you type, your master password included.
             A Wayland session doesn't: choose it on the login screen if your desktop offers one.
             <a href="#" id="x11Hide" class="x11Hide">Don't show this again</a></p>
+          <p id="ptraceWarn" class="x11Warn hidden" role="note"><b>Other programs can read lockDown's page.</b>
+            This system lets any program running as you read lockDown's web process, which holds your titles,
+            usernames and notes. To stop that, run <code>sudo sysctl kernel.yama.ptrace_scope=1</code>, and add the
+            same setting to a file in /etc/sysctl.d/ so it stays after a restart.
+            <a href="#" id="ptraceHide" class="x11Hide">Don't show this again</a></p>
+          </div>
           <div id="unlocking" class="unlocking hidden">welcome</div>
         </div>
       </div>

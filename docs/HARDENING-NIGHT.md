@@ -77,3 +77,16 @@ reports these.
 
 - Pick which commits go to `main`.
 - `./run.sh sign` on rebuilt 0.4.1 packages, then tell me before a release goes up.
+
+## Follow-up from Windows, 4 December 2026: needs testing on Linux
+
+These were written on Windows, after the Windows pass ([WINDOWS-HARDENING.md](WINDOWS-HARDENING.md)), to match it.
+The decision logic is covered by unit tests that also run on Windows. The Linux-only parts have **not been
+compiled or run on Linux yet**. Please check them there:
+
+| What | Where | How to check on Linux |
+|---|---|---|
+| Release builds drop the start-up variables: WebKit inspector and sandbox switches, `GTK_MODULES`, GIO, GStreamer and gdk-pixbuf paths. An AppImage keeps paths inside its own mount | `harden.rs` `linux_start::plan` / `scrub_and_restart` | Start a release build with `WEBKIT_INSPECTOR_HTTP_SERVER=127.0.0.1:9222`. Nothing should listen on 9222. Then try the AppImage: it should still start and play no worse than before |
+| `LD_PRELOAD` / `LD_AUDIT` / `LD_LIBRARY_PATH` make lockDown start itself again without them | same | `LD_PRELOAD=/usr/lib/libSegFault.so` (or any harmless .so), then check `/proc/<pid>/maps` doesn't list it and `/proc/<pid>/environ` has no `LD_PRELOAD`. A library that hooks `exec` to stay should bring up the red lock-screen warning |
+| Lock-screen warning when Yama `ptrace_scope` is 0 | `linux_start::web_process_readable`, `ptraceWarn` | With `sudo sysctl kernel.yama.ptrace_scope=0` the yellow note shows. With 1 it doesn't. "Don't show this again" works |
+| X11 warning (from earlier today) | `on_x11`, `x11Warn` | Shows in an X11 session and with `GDK_BACKEND=x11` on Wayland. Doesn't show on plain Wayland |

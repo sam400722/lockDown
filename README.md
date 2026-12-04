@@ -140,6 +140,13 @@ from Windows:
 - *X11 warning:* on X11, including apps forced onto XWayland, any program can read every keystroke, your master
   password included. The lock screen says so whenever lockDown runs there. Use a Wayland session if your desktop
   offers one: Wayland keeps apps from reading each other's keys.
+- *Start-up environment:* release builds drop the variables that would open WebKitGTK's remote inspector into the
+  page, switch off its web sandbox, or load other code through GTK, GIO, GStreamer or gdk-pixbuf (an AppImage keeps
+  its own library paths). If `LD_PRELOAD`, `LD_AUDIT` or `LD_LIBRARY_PATH` is set, lockDown starts itself again
+  without them. If a preloaded library is still there afterwards, the lock screen warns not to unlock.
+- *The web process* can't be protected by the app on Linux: `PR_SET_DUMPABLE` doesn't carry over to it. Where the
+  kernel's Yama `ptrace_scope` is 0 (Fedora, Debian and others), any program running as you can read it, so the lock
+  screen says how to set it to 1. Ubuntu and Arch already use 1.
 - *No screenshot blocking:* X11 lets any program read the screen, so the switch is hidden. On Wayland, screen capture
   already asks you first (a portal), so there's nothing for lockDown to add.
 

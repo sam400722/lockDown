@@ -84,6 +84,10 @@ button.go:focus-visible { outline: 1px dotted #fff; outline-offset: 2px; }
 .x11Warn { margin: 14px 0 0 68px; max-width: 300px; padding: 6px 8px; font-size: 11px; line-height: 1.4; color: #000;
   background: #ffffe1; border: 1px solid #000; }
 .x11Warn .x11Hide { display: block; margin-top: 4px; color: #0645ad; }
+.x11Warn code { font-size: 10px; background: #f0f0d8; padding: 0 2px; }
+#injectWarn { background: #ffe1e1; border-color: #a00; }
+.lockWarns { max-height: 200px; overflow-y: auto; }
+.lockWarns .x11Warn { margin-top: 8px; }
 .dialog .resetWord { width: 100%; margin-top: 8px; font-family: monospace; letter-spacing: 1px; }
 .dialog .resetErr { color: #a00; font-size: 11px; min-height: 14px; margin: 4px 0 0; }
 .unlocking { font-family: var(--brand); font-size: 48px; font-style: italic; color: #fff; padding-left: 12px; }

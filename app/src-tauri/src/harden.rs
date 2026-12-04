@@ -56,6 +56,181 @@ pub use imp::private_path;
 #[cfg(all(windows, test))]
 pub use imp::{token_user, user_sid};
 
+/// Linux: what lockDown does with its environment at start-up (see [`linux_start`]).
+#[cfg(any(target_os = "linux", test))]
+pub mod linux_start {
+    //! Linux's versions of the WebView2 override variables (Windows: `imp::WEBVIEW2_OVERRIDES`). Any program
+    //! running as the user can set environment variables for every later start (`~/.profile`, `~/.config/environment.d`,
+    //! a `.desktop` file), and each of these either opens the page to outside control or loads someone else's code into
+    //! lockDown or its web process:
+    //! - `WEBKIT_INSPECTOR_SERVER` / `_HTTP_SERVER`: WebKitGTK's remote inspector, a DevTools port into the page;
+    //! - `WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS`, `WEBKIT_FORCE_SANDBOX`: turn the web process sandbox off;
+    //! - `WEBKIT_INJECTED_BUNDLE_PATH`, `WEBKIT_EXEC_PATH`: run a different web process or load a bundle into it;
+    //! - `GTK_MODULES`, `GTK3_MODULES`, `GTK_PATH`, `GIO_EXTRA_MODULES`, `GIO_MODULE_DIR`, the GStreamer plugin
+    //!   paths and the gdk-pixbuf loader paths: libraries GTK, GIO, GStreamer and gdk-pixbuf load at start;
+    //! - `LD_PRELOAD`, `LD_AUDIT`, `LD_LIBRARY_PATH`: libraries the system loader puts into the process.
+    //!
+    //! The loader variables act before `main` runs, so dropping them isn't enough: lockDown starts itself again
+    //! without them (`exec`), and if a preloaded library is still mapped after that (one that hooked `exec` to stay),
+    //! the lock screen says so.
+    //!
+    //! **AppImage:** its launcher points some of these at libraries inside the AppImage itself. A path variable is kept
+    //! when every folder in it is inside the AppImage's own mount (`APPDIR`), and only when lockDown's own program is
+    //! in there too, so a made-up `APPDIR` doesn't count.
+    //!
+    //! Release builds only: debug builds keep them for development tools.
+
+    use std::path::Path;
+
+    /// Dropped whatever their value.
+    pub const ALWAYS: &[&str] = &[
+        "WEBKIT_INSPECTOR_SERVER",
+        "WEBKIT_INSPECTOR_HTTP_SERVER",
+        "WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS",
+        "WEBKIT_FORCE_SANDBOX",
+        "WEBKIT_INJECTED_BUNDLE_PATH",
+        "WEBKIT_EXEC_PATH",
+        "GTK_MODULES",
+        "GTK3_MODULES",
+        "GIO_EXTRA_MODULES",
+        "LD_PRELOAD",
+        "LD_AUDIT",
+    ];
+
+    /// Dropped unless every folder in them is inside the AppImage lockDown runs from.
+    pub const PATHS: &[&str] = &[
+        "GTK_PATH",
+        "GIO_MODULE_DIR",
+        "GST_PLUGIN_PATH",
+        "GST_PLUGIN_PATH_1_0",
+        "GST_PLUGIN_SYSTEM_PATH",
+        "GST_PLUGIN_SYSTEM_PATH_1_0",
+        "GST_PLUGIN_SCANNER",
+        "GST_PLUGIN_SCANNER_1_0",
+        "GDK_PIXBUF_MODULE_FILE",
+        "GDK_PIXBUF_MODULEDIR",
+        "LD_LIBRARY_PATH",
+    ];
+
+    /// The ones the system loader reads before `main`: dropping them needs a fresh start.
+    pub const LOADER: &[&str] = &["LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH"];
+
+    /// Set on the fresh start, carrying the libraries `LD_PRELOAD` named, to check they're gone.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub const RESTARTED: &str = "LOCKDOWN_RESTARTED_WITHOUT";
+
+    #[derive(Debug, Default, PartialEq, Eq)]
+    pub struct Plan {
+        /// Variables to remove.
+        pub drop: Vec<String>,
+        /// A loader variable was set: start again without it.
+        pub restart: bool,
+        /// The libraries `LD_PRELOAD` and `LD_AUDIT` named, to look for after the fresh start.
+        pub preloaded: Vec<String>,
+    }
+
+    /// Whether every entry of a `:`-separated path list is inside `appdir`.
+    fn inside(value: &str, appdir: &Path) -> bool {
+        let entries: Vec<&str> = value.split(':').filter(|e| !e.is_empty()).collect();
+        !entries.is_empty()
+            && entries.iter().all(|e| {
+                let p = Path::new(e);
+                e.starts_with('/') && !p.components().any(|c| matches!(c, std::path::Component::ParentDir)) && p.starts_with(appdir)
+            })
+    }
+
+    /// What to do with the environment `vars`, for a program at `exe` (`APPDIR` taken from `vars`).
+    pub fn plan(vars: &[(String, String)], exe: &Path) -> Plan {
+        let get = |k: &str| vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        // The AppImage's own folder, only if lockDown really runs from it.
+        let appdir = get("APPDIR").filter(|d| d.starts_with('/')).map(Path::new).filter(|d| d.components().count() > 2 && exe.starts_with(d));
+        let mut out = Plan::default();
+        for (name, value) in vars {
+            let n = name.as_str();
+            let bad = if ALWAYS.contains(&n) {
+                true
+            } else if PATHS.contains(&n) {
+                !appdir.is_some_and(|d| inside(value, d))
+            } else {
+                false
+            };
+            if !bad {
+                continue;
+            }
+            out.drop.push(name.clone());
+            if LOADER.contains(&n) {
+                out.restart = true;
+            }
+            if n == "LD_PRELOAD" || n == "LD_AUDIT" {
+                out.preloaded.extend(value.split([':', ' ']).filter(|s| !s.is_empty()).map(str::to_string));
+            }
+        }
+        out
+    }
+
+    /// Whether any of `libraries` is mapped in a process whose `/proc/<pid>/maps` is `maps`. A bare name (`libx.so`)
+    /// matches by file name, a path by the whole path.
+    pub fn still_loaded(maps: &str, libraries: &[String]) -> bool {
+        maps.lines().filter_map(|l| l.split_whitespace().nth(5)).any(|mapped| {
+            libraries.iter().any(|lib| {
+                if lib.contains('/') {
+                    mapped == lib
+                } else {
+                    Path::new(mapped).file_name().is_some_and(|f| f == lib.as_str())
+                }
+            })
+        })
+    }
+
+    /// Release builds, first thing in `run()`: drops the variables, and if a loader variable was set, starts lockDown
+    /// again without it (this call then doesn't return). Returns whether a preloaded library survived the fresh start
+    /// and is in the process anyway, for the lock screen to warn about.
+    #[cfg(target_os = "linux")]
+    pub fn scrub_and_restart() -> bool {
+        use std::os::unix::process::CommandExt as _;
+        let vars: Vec<(String, String)> = std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().unwrap_or_default())))
+            .collect();
+        let exe = std::fs::read_link("/proc/self/exe").unwrap_or_default();
+        let p = plan(&vars, &exe);
+        for name in &p.drop {
+            // Safety: called first thing in main, before any other thread exists.
+            unsafe { std::env::remove_var(name) };
+        }
+        let earlier: Option<Vec<String>> =
+            std::env::var(RESTARTED).ok().map(|v| v.split('\n').filter(|s| !s.is_empty()).map(str::to_string).collect());
+        if let Some(earlier) = earlier {
+            unsafe { std::env::remove_var(RESTARTED) };
+            // The fresh start: anything that was preloaded should be gone now.
+            let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+            return p.restart || still_loaded(&maps, &earlier);
+        }
+        if p.restart {
+            unsafe { std::env::set_var(RESTARTED, p.preloaded.join("\n") + "\n") };
+            let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+            // exec only returns if it failed.
+            let mut cmd = std::process::Command::new("/proc/self/exe");
+            if let Some(argv0) = std::env::args_os().next() {
+                cmd.arg0(argv0); // keep the name GTK and the desktop see
+            }
+            let e = cmd.args(args).exec();
+            eprintln!("lockDown: couldn't start again without LD_PRELOAD and friends: {e}");
+            unsafe { std::env::remove_var(RESTARTED) };
+            return !p.preloaded.is_empty();
+        }
+        false
+    }
+
+    /// Linux: whether other programs running as the user can attach to lockDown's web process, which, unlike
+    /// lockDown's own process, Linux doesn't let an app protect (`PR_SET_DUMPABLE` is reset when WebKitGTK starts
+    /// it). With Yama's `ptrace_scope` at 1 or more (Ubuntu, Arch and others) only a parent can; at 0 (Fedora, Debian
+    /// and others), any program running as the user can read the page: titles, usernames, notes.
+    #[cfg(target_os = "linux")]
+    pub fn web_process_readable() -> bool {
+        std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope").map(|s| s.trim() == "0").unwrap_or(true)
+    }
+}
+
 /// Turns 3 on or off for a window.
 pub fn exclude_from_capture(window: &tauri::WebviewWindow, on: bool) -> Result<(), String> {
     imp::exclude_from_capture(window, on)
@@ -515,5 +690,82 @@ mod tests {
         super::protect_process().unwrap();
         assert_eq!(unsafe { libc::prctl(libc::PR_GET_DUMPABLE) }, 0);
         assert!(!other_program_can_read_environ(), "another program could still read the process");
+    }
+}
+
+#[cfg(test)]
+mod linux_start_tests {
+    use super::linux_start::{plan, still_loaded};
+    use std::path::Path;
+
+    fn vars(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn the_inspector_gtk_modules_and_sandbox_switch_are_dropped() {
+        let p = plan(
+            &vars(&[
+                ("WEBKIT_INSPECTOR_SERVER", "127.0.0.1:9222"),
+                ("GTK_MODULES", "evil"),
+                ("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS", "1"),
+                ("GST_PLUGIN_PATH", "/home/u/.evil"),
+                ("HOME", "/home/u"),
+                ("WAYLAND_DISPLAY", "wayland-0"),
+            ]),
+            Path::new("/usr/bin/lockdown"),
+        );
+        assert_eq!(p.drop, ["WEBKIT_INSPECTOR_SERVER", "GTK_MODULES", "WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS", "GST_PLUGIN_PATH"]);
+        assert!(!p.restart, "none of these needs a fresh start");
+    }
+
+    #[test]
+    fn loader_variables_mean_a_fresh_start() {
+        let p = plan(&vars(&[("LD_PRELOAD", "/tmp/hook.so libother.so"), ("LD_LIBRARY_PATH", "/opt/x/lib")]), Path::new("/usr/bin/lockdown"));
+        assert!(p.restart);
+        assert_eq!(p.drop, ["LD_PRELOAD", "LD_LIBRARY_PATH"]);
+        assert_eq!(p.preloaded, ["/tmp/hook.so", "libother.so"]);
+    }
+
+    #[test]
+    fn an_appimage_keeps_its_own_library_paths_only() {
+        let exe = Path::new("/tmp/.mount_lockDaB12/usr/bin/lockdown");
+        let own = plan(
+            &vars(&[
+                ("APPDIR", "/tmp/.mount_lockDaB12"),
+                ("GDK_PIXBUF_MODULE_FILE", "/tmp/.mount_lockDaB12/usr/lib/loaders.cache"),
+                ("LD_LIBRARY_PATH", "/tmp/.mount_lockDaB12/usr/lib:/tmp/.mount_lockDaB12/usr/lib64"),
+            ]),
+            exe,
+        );
+        assert_eq!(own, Default::default(), "the AppImage's own paths stay, and no fresh start");
+        // Anything outside the AppImage, or a ../ way out of it, goes.
+        let mixed = plan(
+            &vars(&[
+                ("APPDIR", "/tmp/.mount_lockDaB12"),
+                ("LD_LIBRARY_PATH", "/tmp/.mount_lockDaB12/usr/lib:/home/u/evil"),
+                ("GTK_PATH", "/tmp/.mount_lockDaB12/../../home/u/evil"),
+            ]),
+            exe,
+        );
+        assert_eq!(mixed.drop, ["LD_LIBRARY_PATH", "GTK_PATH"]);
+        assert!(mixed.restart);
+        // A made-up APPDIR (lockDown isn't running from it) counts for nothing.
+        let fake = plan(&vars(&[("APPDIR", "/home/u/fake"), ("GTK_PATH", "/home/u/fake/gtk")]), Path::new("/usr/bin/lockdown"));
+        assert_eq!(fake.drop, ["GTK_PATH"]);
+        // GTK modules are refused even from inside the AppImage.
+        let always = plan(&vars(&[("APPDIR", "/tmp/.mount_lockDaB12"), ("GTK_MODULES", "/tmp/.mount_lockDaB12/x.so")]), exe);
+        assert_eq!(always.drop, ["GTK_MODULES"]);
+    }
+
+    #[test]
+    fn a_library_that_survived_the_fresh_start_is_found() {
+        let maps = "7f00-7f01 r-xp 00000000 08:01 123 /usr/lib/libc.so.6\n\
+                    7f02-7f03 r-xp 00000000 08:01 456 /tmp/hook.so\n\
+                    7f04-7f05 rw-p 00000000 00:00 0 \n";
+        assert!(still_loaded(maps, &["/tmp/hook.so".into()]));
+        assert!(still_loaded(maps, &["hook.so".into()]), "a bare name matches the file name");
+        assert!(!still_loaded(maps, &["/tmp/other.so".into(), "libother.so".into()]));
+        assert!(!still_loaded(maps, &[]));
     }
 }
