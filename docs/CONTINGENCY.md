@@ -12,8 +12,8 @@ with the operating system: WebView2 on Windows, WebKitGTK on Linux, Android Syst
 | Signal | Where | State |
 |---|---|---|
 | RustSec advisories against `Cargo.lock` | `.github/workflows/audit.yml`: on every push and once a day. A daily failure opens a GitHub issue | **On** |
-| GitHub Dependabot alerts | Repo settings > Code security | **Off**: turn on |
-| Private vulnerability reports from outsiders | Repo settings > Code security > Private vulnerability reporting, and [SECURITY.md](../SECURITY.md) | **Off**: turn on |
+| GitHub Dependabot alerts | Repo settings > Code security. Security updates are on too: GitHub opens a pull request with the fix | **On** (since 4 Dec 2026) |
+| Private vulnerability reports from outsiders | Repo settings > Code security > Private vulnerability reporting, and [SECURITY.md](../SECURITY.md) | **On** (since 4 Dec 2026) |
 | News for the big pieces: Tauri, wry, AWS-LC, RustCrypto, WebView2 and WebKitGTK | Their GitHub security advisories (Watch > Custom > Security alerts) | Owner's choice |
 
 ## First hour: triage
@@ -120,7 +120,7 @@ This covers the Android release key (the keystore outside the repo) and the mini
 
 ## Getting ready (do these now, so the plans above work)
 
-- [ ] Turn on Dependabot alerts and private vulnerability reporting in the repo settings.
+- [x] Turn on Dependabot alerts and private vulnerability reporting in the repo settings (4 Dec 2026).
 - [ ] Keep an offline copy of both signing keys (an encrypted USB stick, not this PC). Without it, a lost key means
       users can't update the Android app.
 - [ ] Add `cargo deny` (or `cargo vet`) to CI. It would check licences, ban known-bad crates, and flag duplicate or
