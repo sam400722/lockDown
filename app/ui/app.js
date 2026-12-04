@@ -379,7 +379,9 @@ $("lockForm").addEventListener("submit", async (e) => {
     pw1.clear(); pw2.clear();
     const fresh = mode !== "unlock";
     await showVault();
+    const sameDrive = !st.mobile && (await invoke("key_file_same_drive"));
     if (notice) toast(notice, 9000);
+    else if (sameDrive) toast("Your key file is on the same drive as the vault, so anyone who copies this drive gets both. Move it to a USB stick (lockDown will find it there).", 10000);
     if (fresh) await offerKeyFileCopy();
   } catch (err) {
     unlockingView(false);
@@ -592,7 +594,7 @@ async function editItem(id, kindName) {
         input.value = cur.slice(0, -(aliasDomain.length + 1));
       } else {
         if (cur && !(await ask(`Replace "${cur}" with a new email alias?`, { title: "Email alias", yes: "Replace", no: "Cancel", kind: "info" }))) return;
-        try { input.value = (await invoke("make_alias", { hint: aliasHint() })).split("@")[0]; }
+        try { input.value = (await invoke("make_alias")).split("@")[0]; }
         catch (e) { return toast(errText(e)); }
         hint.classList.remove("hidden");
       }
@@ -612,11 +614,6 @@ async function editItem(id, kindName) {
     render();
     return { cell, toggle, value: () => (on ? fullAddress() : input.value) };
   }
-  // What an alias is named after: the item's web address if it has one, else its title.
-  const aliasHint = () => {
-    const w = [...box.children].find((e) => e.fieldName && /^(website|url|web address)$/i.test(e.fieldName()));
-    return (w && w.read().value.trim()) || title.value.trim();
-  };
   // Under the fields: a button for each standard field of this kind that isn't there (so a removed one can come
   // back; logins also offer Email), then "Other field" for one with its own name.
   const addBar = h("div", { class: "addBar" });
@@ -902,7 +899,12 @@ $("settingsBtn").addEventListener("click", () => modal("Tools",
     "over the whole file. All symmetric, so quantum attacks on RSA and elliptic curves don't apply. Names, notes and sizes are hidden too." })));
 
 // ------------------------------------------------------------------ auto-lock
-async function lockNow() { clearTimeout(bumpIdle.t); await invoke("lock"); closeModal(); await showLock(); }
+async function lockNow() {
+  if (lockNow.busy) return;
+  lockNow.busy = true;
+  try { clearTimeout(bumpIdle.t); clearTimeout(lockNow.hidden); lockNow.hiddenAt = 0; await invoke("lock"); closeModal(); await showLock(); }
+  finally { lockNow.busy = false; }
+}
 $("lockNow").addEventListener("click", lockNow);
 function bumpIdle() { clearTimeout(bumpIdle.t); bumpIdle.at = Date.now() + AUTO_LOCK_MS; bumpIdle.t = setTimeout(lockNow, AUTO_LOCK_MS); showCountdown(); }
 // The status bar counts down to the auto-lock.
@@ -911,11 +913,21 @@ function showCountdown() {
   const s = Math.max(0, Math.ceil((bumpIdle.at - Date.now()) / 1000));
   $("stLock").textContent = `Locks in ${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
-setInterval(showCountdown, 1000);
+// Timers stop while the computer sleeps, so the deadlines are also checked against the clock every second: a vault
+// left open when the lid closed locks as soon as the computer wakes, if its time ran out meanwhile.
+setInterval(() => {
+  showCountdown();
+  if ($("vaultScreen").classList.contains("hidden")) return;
+  const now = Date.now();
+  if ((bumpIdle.at && now >= bumpIdle.at) || (lockNow.hiddenAt && now >= lockNow.hiddenAt)) lockNow();
+}, 1000);
 for (const ev of ["pointerdown", "keydown", "wheel", "touchstart"]) document.addEventListener(ev, () => { if (!$("vaultScreen").classList.contains("hidden")) bumpIdle(); }, { passive: true });
 document.addEventListener("visibilitychange", () => {
-  clearTimeout(lockNow.hidden);
-  if (document.hidden && !$("vaultScreen").classList.contains("hidden")) lockNow.hidden = setTimeout(lockNow, HIDDEN_LOCK_MS);
+  clearTimeout(lockNow.hidden); lockNow.hiddenAt = 0;
+  if (document.hidden && !$("vaultScreen").classList.contains("hidden")) {
+    lockNow.hiddenAt = Date.now() + HIDDEN_LOCK_MS;
+    lockNow.hidden = setTimeout(lockNow, HIDDEN_LOCK_MS);
+  }
 });
 
 // ------------------------------------------------------------------ the window frame

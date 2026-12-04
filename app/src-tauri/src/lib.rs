@@ -64,6 +64,66 @@ fn bak_path(path: &Path) -> PathBuf {
     path.with_extension("lockdown.bak")
 }
 
+// ---------------------------------------------------------------------------------------------- private files
+
+/// Writes a file only its owner can read or change (Unix: mode 0600; on Windows the user's profile folders are
+/// already private). Used for everything lockDown writes: the vault and its temporary file, rollback records, the
+/// key-file memo and settings. A file system without Unix permissions (a FAT USB stick) just ignores the mode.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut f = o.open(path)?;
+    make_private(path); // the mode above only applies to a new file
+    f.write_all(bytes)
+}
+
+/// Unix: makes an existing file owner-only (0600) or folder owner-only (0700). Best effort: a file system without
+/// Unix permissions refuses, and that's fine.
+fn make_private(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = if path.is_dir() { 0o700 } else { 0o600 };
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// At start-up: the data folder and everything directly in it become owner-only, so files written by older
+/// versions (readable by every account on the PC) are tightened too.
+fn make_folder_private(dir: &Path) {
+    make_private(dir);
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            make_private(&e.path());
+        }
+    }
+}
+
+/// Whether two paths are on the same drive (Unix: the same device; Windows: the same drive letter). A key file on
+/// the vault's own drive protects nothing against someone who copies that drive.
+fn same_drive(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        matches!((std::fs::metadata(a), std::fs::metadata(b)), (Ok(x), Ok(y)) if x.dev() == y.dev())
+    }
+    #[cfg(windows)]
+    {
+        let drive = |p: &Path| std::fs::canonicalize(p).ok().and_then(|c| c.components().next().map(|d| d.as_os_str().to_ascii_lowercase()));
+        matches!((drive(a), drive(b)), (Some(x), Some(y)) if x == y)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
 // ---------------------------------------------------------------------------------------------- rollback records
 //
 // The newest save of each vault this device has seen is recorded in up to three places, and the rollback check
@@ -114,7 +174,7 @@ fn write_seen_file(p: &Path, now: &Seen) -> Res<()> {
         Some(s) => s.generation = now.generation,
         None => list.push(now.clone()),
     }
-    std::fs::write(p, serde_json::to_vec(&list).map_err(err)?).map_err(err)
+    write_private(p, &serde_json::to_vec(&list).map_err(err)?).map_err(err)
 }
 
 /// Records the vault's current save everywhere. The record next to the vault must succeed (as before); the
@@ -146,7 +206,7 @@ fn check_rollback(files: &[PathBuf], v: &Vault) -> Res<Option<String>> {
 fn save(s: &AppState, v: &mut Vault) -> Res<()> {
     let path = &s.path;
     let tmp = path.with_extension("lockdown.tmp");
-    std::fs::write(&tmp, v.next_bytes()).map_err(err)?;
+    write_private(&tmp, &v.next_bytes()).map_err(err)?;
     if path.exists() {
         std::fs::copy(path, bak_path(path)).map_err(err)?;
     }
@@ -190,7 +250,7 @@ fn hex(b: &[u8]) -> String {
 
 fn remember_key_file(dir: &Path, path: &Path, kf: &[u8; KEY_FILE_LEN]) -> Res<()> {
     let memo = KeyFileMemo { path: path.to_string_lossy().into_owned(), fingerprint: hex(&key_file_fingerprint(kf)) };
-    std::fs::write(memo_path(dir), serde_json::to_vec(&memo).map_err(err)?).map_err(err)
+    write_private(&memo_path(dir), &serde_json::to_vec(&memo).map_err(err)?).map_err(err)
 }
 
 fn read_key_file(path: &Path) -> Res<KeyFile> {
@@ -222,7 +282,9 @@ fn load_key_file(app: &AppHandle, s: &AppState, at: &str) -> Res<KeyFile> {
         }
     }
     let _ = (app, s);
-    read_key_file(Path::new(at))
+    let kf = read_key_file(Path::new(at))?;
+    make_private(Path::new(at)); // a key file saved by an older version may be readable by every account
+    Ok(kf)
 }
 
 /// Writes a new key file where the user chose (never over an existing file on the desktop; on Android the save
@@ -334,9 +396,11 @@ fn check_key_location(dir: &Path, chosen: &Path) -> Res<()> {
 fn write_key_file(dir: &Path, path: &Path, kf: &[u8; KEY_FILE_LEN]) -> Res<()> {
     check_key_location(dir, path)?;
     use std::io::Write as _;
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut f = o
         .open(path)
         .map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists {
             "a file with that name is already there; pick another name so no key file gets overwritten".to_string()
@@ -691,6 +755,13 @@ fn delete_item(s: State<AppState>, id: String) -> Res<()> {
     })
 }
 
+/// After unlocking: whether the key file is on the same drive as the vault, so the page can suggest moving it.
+#[tauri::command]
+fn key_file_same_drive(s: State<AppState>) -> bool {
+    let key = s.key_path.lock().ok().and_then(|g| g.clone());
+    key.is_some_and(|k| same_drive(&s.dir, &k))
+}
+
 // ---------------------------------------------------------------------------------------------- email aliases
 
 /// The domain email aliases are made on (empty until set). Kept inside the vault, so only while unlocked.
@@ -712,8 +783,8 @@ fn set_alias_domain(s: State<AppState>, domain: String) -> Res<String> {
 /// A new alias on the vault's alias domain, named after `hint` (the site's address or the item's title). Made
 /// here, offline: the alias service creates it when the first email arrives.
 #[tauri::command]
-fn make_alias(s: State<AppState>, hint: String) -> Res<String> {
-    with_vault(&s, |v| generate_alias(&hint, v.alias_domain()).map_err(err))
+fn make_alias(s: State<AppState>) -> Res<String> {
+    with_vault(&s, |v| generate_alias(v.alias_domain()).map_err(err))
 }
 
 /// "Turn off lockDown": drops the vault (wiping its keys) and quits.
@@ -815,10 +886,27 @@ fn set_allow_screenshots(app: AppHandle, s: State<AppState>, allow: bool) -> Res
     harden::exclude_from_capture(&window, !allow)?;
     let mut settings = read_settings(&s.dir);
     settings.allow_screenshots = allow;
-    std::fs::write(settings_path(&s.dir), serde_json::to_vec(&settings).map_err(err)?).map_err(err)
+    write_private(&settings_path(&s.dir), &serde_json::to_vec(&settings).map_err(err)?).map_err(err)
 }
 
 // ---------------------------------------------------------------------------------------------- start
+
+/// The window may only ever show lockDown's own page. Any attempt to load something else (a link, a redirect, an
+/// injected `location = ...`) is refused, so a web page can never run with access to the vault's commands.
+fn navigation_guard<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
+    tauri::plugin::Builder::new("navigation-guard").on_navigation(|_, url| own_page(url)).build()
+}
+
+/// lockDown's own page: `tauri://localhost` (Linux, macOS), `http(s)://tauri.localhost` (Windows, Android), and in
+/// debug builds the local dev server.
+fn own_page(url: &tauri::Url) -> bool {
+    let host = url.host_str().unwrap_or("");
+    match url.scheme() {
+        "tauri" => host == "localhost",
+        "http" | "https" => host == "tauri.localhost" || (cfg!(debug_assertions) && matches!(host, "localhost" | "127.0.0.1")),
+        _ => false,
+    }
+}
 
 /// `$XDG_STATE_HOME/<id>`, or `~/.local/state/<id>` (the XDG default).
 #[cfg(target_os = "linux")]
@@ -845,6 +933,7 @@ pub fn run() {
         }
     }
     let builder = tauri::Builder::default()
+        .plugin(navigation_guard())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_clipboard_manager::init());
@@ -883,6 +972,8 @@ pub fn run() {
             }
             std::fs::create_dir_all(&dir)?;
             std::fs::create_dir_all(&local_dir)?;
+            make_folder_private(&dir);
+            make_folder_private(&local_dir);
             if let Some(w) = app.get_webview_window("main") {
                 if let Err(e) = harden::exclude_from_capture(&w, !read_settings(&dir).allow_screenshots) {
                     eprintln!("lockDown: screenshot protection: {e}");
@@ -923,6 +1014,7 @@ pub fn run() {
             set_allow_screenshots,
             get_alias_domain,
             set_alias_domain,
+            key_file_same_drive,
             make_alias,
             quit
         ])
@@ -969,6 +1061,42 @@ mod tests {
         for d in [&s.dir, &s.local_dir, &key.parent().unwrap().to_path_buf()] {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    #[test]
+    fn only_our_own_page_can_load() {
+        for ok in ["tauri://localhost/", "tauri://localhost/index.html", "http://tauri.localhost/", "https://tauri.localhost/x"] {
+            assert!(own_page(&tauri::Url::parse(ok).unwrap()), "{ok}");
+        }
+        for bad in ["https://evil.example/", "http://tauri.localhost.evil.example/", "tauri://evil/", "file:///etc/passwd",
+            "data:text/html,<script>", "javascript:alert(1)", "https://localhost.evil.example/"] {
+            assert!(!own_page(&tauri::Url::parse(bad).unwrap()), "{bad}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_and_folders_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let dir = temp_dir("private");
+        let old = dir.join("from-an-old-version");
+        std::fs::write(&old, b"x").unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        make_folder_private(&dir);
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&old), 0o600);
+        let new = dir.join("new");
+        write_private(&new, b"secret").unwrap();
+        assert_eq!(mode(&new), 0o600);
+        // Rewriting a file someone loosened tightens it again.
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o666)).unwrap();
+        write_private(&new, b"again").unwrap();
+        assert_eq!(mode(&new), 0o600);
+        assert_eq!(std::fs::read(&new).unwrap(), b"again");
+        assert!(same_drive(&dir, &new));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

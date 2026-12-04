@@ -446,41 +446,17 @@ fn alias_domains_are_checked_and_tidied() {
 }
 
 #[test]
-fn alias_site_names_come_from_the_address_or_title() {
-    for (hint, want) in [
-        ("https://www.github.com/login", "github"),
-        ("github.com", "github"),
-        ("accounts.google.co.uk", "google"),
-        ("http://user@shop.example.com:8080/cart?x=1", "example"),
-        ("My Bank", "mybank"),
-        ("Café Ünïcode", "cafncode"),
-        ("", ""),
-        ("!!!", ""),
-        ("a-very-long-site-name-that-goes-on.com", "averylongsitenam"),
-    ] {
-        assert_eq!(alias_site_name(hint), want, "{hint:?}");
-    }
-}
-
-#[test]
 fn aliases_are_random_well_formed_and_need_a_domain() {
-    assert_eq!(generate_alias("github.com", ""), Err(AliasError::NoDomain));
-    assert_eq!(generate_alias("github.com", "not a domain"), Err(AliasError::BadDomain));
+    assert_eq!(generate_alias(""), Err(AliasError::NoDomain));
+    assert_eq!(generate_alias("not a domain"), Err(AliasError::BadDomain));
 
-    let a = generate_alias("https://github.com", "Me.AnonAddy.com").unwrap();
+    let a = generate_alias("Me.AnonAddy.com").unwrap();
     let (local, domain) = a.split_once('@').unwrap();
     assert_eq!(domain, "me.anonaddy.com");
-    let (site, rand) = local.split_once('.').unwrap();
-    assert_eq!(site, "github");
-    assert_eq!(rand.len(), 6);
-    assert!(rand.bytes().all(|b| b"abcdefghijkmnpqrstuvwxyz23456789".contains(&b)), "{rand}");
-
-    let b = generate_alias("", "me.anonaddy.com").unwrap();
-    let local = b.split_once('@').unwrap().0;
     assert_eq!(local.len(), 10);
-    assert!(!local.contains('.'));
+    assert!(local.bytes().all(|b| b"abcdefghijkmnpqrstuvwxyz23456789".contains(&b)), "{local}");
 
-    let many: std::collections::HashSet<String> = (0..200).map(|_| generate_alias("x.com", "me.anonaddy.com").unwrap()).collect();
+    let many: std::collections::HashSet<String> = (0..200).map(|_| generate_alias("me.anonaddy.com").unwrap()).collect();
     assert_eq!(many.len(), 200, "aliases repeat");
 }
 

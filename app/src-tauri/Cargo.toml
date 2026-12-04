@@ -35,10 +35,12 @@ sha2 = "0.11"
 fontdue = "0.9.5"
 
 # Linux: process hardening (harden.rs, prctl) and a clipboard copy marked secret, so clipboard managers that honour
-# KDE's password-manager hint (Klipper, CopyQ and others) keep it out of their history. Both already in the build.
+# KDE's password-manager hint (Klipper, CopyQ and others) keep it out of their history, on X11 and Wayland. Both
+# already in the build.
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
-arboard = { version = "3.7", default-features = false }
+# Wayland's data-control protocol where the compositor offers it (labwc, sway, KDE...), else X11/XWayland.
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 # So the font drawing used on other platforms is tested here too.

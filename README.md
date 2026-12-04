@@ -123,9 +123,9 @@ cargo tauri android build --apk --target aarch64    # signed APK; needs gen/andr
 
 Give each site its own address so your real email stays private, like Proton Pass's aliases, but **free, with no
 API key, and without lockDown going online**. The **@** switch next to an Email field (a login gets one with
-**Add: Email** under its fields) fills in a new address such as `github.k7x2m9@yourname.anonaddy.com`: the site's
-name, so you can see who used or sold it, and six random characters, so it can't be guessed. While the switch is on,
-only the part before the @ can be edited (any name works there); the domain is fixed so the alias can't break.
+**Add: Email** under its fields) fills in a new address such as `k7x2m9qp4t@yourname.anonaddy.com`: ten random
+characters, so it can't be guessed and says nothing about the site. While the switch is on, only the part before the
+@ can be edited (rename it to anything, such as `shop.k7x2`); the domain is fixed so the alias can't break.
 Switch it off to edit the whole address. The alias service creates the alias when
 the site's first email arrives (the confirmation email included) and forwards it to your real inbox.
 

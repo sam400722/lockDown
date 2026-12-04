@@ -756,46 +756,19 @@ pub fn normalize_alias_domain(domain: &str) -> Result<String, AliasError> {
     Ok(d)
 }
 
-/// A short, lowercase name for the site an alias is for, from its web address or title: `https://www.github.com/x`
-/// gives `github`, `accounts.google.co.uk` gives `google`, "My Bank" gives `mybank`. Empty if nothing usable.
-pub fn alias_site_name(hint: &str) -> String {
-    let h = hint.trim().to_ascii_lowercase();
-    let h = h.split("://").last().unwrap_or("");
-    let host = h.split(['/', '?', '#']).next().unwrap_or("");
-    let host = host.rsplit('@').next().unwrap_or("").split(':').next().unwrap_or("");
-    let looks_like_host = host.contains('.') && !host.contains(' ');
-    let word = if looks_like_host {
-        let mut labels: Vec<&str> = host.split('.').filter(|l| !l.is_empty()).collect();
-        labels.pop(); // the top-level domain
-        // A two-part public suffix such as .co.uk or .com.au.
-        if labels.len() >= 2 && matches!(*labels.last().unwrap(), "co" | "com" | "org" | "net" | "ac" | "gov" | "edu" | "ne" | "or") {
-            labels.pop();
-        }
-        labels.last().copied().unwrap_or("").to_string()
-    } else {
-        h.to_string()
-    };
-    word.chars().filter(|c| c.is_ascii_alphanumeric()).take(16).collect()
-}
-
-/// A new email alias on `domain`: `<site>.<6 random characters>@domain`, or 10 random characters when there's no
-/// site name. The site name tells you who used or sold the address; the random part (30 bits or more) keeps the
-/// address from being guessed. The alias service creates the alias when its first email arrives, so nothing is
-/// sent anywhere to make it.
-pub fn generate_alias(hint: &str, domain: &str) -> Result<String, AliasError> {
+/// A new email alias on `domain`: 10 random characters before the @ (50 bits, so it can't be guessed and says nothing
+/// about the site it's for). The alias service creates the alias when its first email arrives, so nothing is sent
+/// anywhere to make it. The user can rename the part before the @ afterwards.
+pub fn generate_alias(domain: &str) -> Result<String, AliasError> {
     if domain.trim().is_empty() {
         return Err(AliasError::NoDomain);
     }
     let domain = normalize_alias_domain(domain)?;
     // 32 characters with no look-alikes (0/o, 1/l): five bits each, so no character is likelier than another.
     const SET: &[u8; 32] = b"abcdefghijkmnpqrstuvwxyz23456789";
-    let random = |n: usize| -> String {
-        let mut b = vec![0u8; n];
-        random_bytes(&mut b);
-        b.iter().map(|x| SET[(*x as usize) % 32] as char).collect()
-    };
-    let site = alias_site_name(hint);
-    let local = if site.is_empty() { random(10) } else { format!("{site}.{}", random(6)) };
+    let mut b = [0u8; 10];
+    random_bytes(&mut b);
+    let local: String = b.iter().map(|x| SET[(*x as usize) % 32] as char).collect();
     Ok(format!("{local}@{domain}"))
 }
 
