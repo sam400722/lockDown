@@ -452,7 +452,10 @@ mod linux_clip {
             let Some((last, h)) = st.last else { return Ok(()) };
             let still = c.get_text().map(|t| hash(&Zeroizing::new(t)) == h).unwrap_or(false);
             if last == id && still {
-                let _ = c.clear();
+                // Replaced with empty text rather than cleared: arboard's clear() leaves an X11 selection with no
+                // data, and WebKitGTK crashed (SIGSEGV) pasting from it into one of lockDown's own text boxes.
+                use arboard::SetExtLinux as _;
+                let _ = c.set().exclude_from_history().text(String::new());
                 st.last = None;
             }
             Ok(())
@@ -466,11 +469,43 @@ mod linux_clip {
 }
 
 /// Copies a secret and clears it again after `secs` seconds if it's still there.
+/// The latest secret copy that hasn't been cleared yet (Windows: the clipboard sequence number; Linux: the copy's
+/// id), so locking or quitting can clear it at once. The 30-second timer thread dies with the app, and on Windows
+/// the clipboard outlives it: a password copied just before quitting used to stay there.
+#[cfg(any(windows, target_os = "linux"))]
+static PENDING: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+
+#[cfg(any(windows, target_os = "linux"))]
+fn set_pending(token: u64) {
+    if let Ok(mut p) = PENDING.lock() {
+        *p = Some(token);
+    }
+}
+
+/// Clears lockDown's latest copied secret now, if the clipboard still holds it (something copied since is left
+/// alone). Called on lock and when the app exits.
+pub fn clear_copied_now(app: &tauri::AppHandle) {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        let _ = app;
+        let Some(token) = PENDING.lock().ok().and_then(|mut p| p.take()) else { return };
+        #[cfg(windows)]
+        clip::clear_if_unchanged(token as u32);
+        #[cfg(target_os = "linux")]
+        linux_clip::clear_if_unchanged(token);
+    }
+    #[cfg(target_os = "android")]
+    crate::phone::clear_copied_now(app);
+    #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
+    let _ = app;
+}
+
 pub fn copy_secret(app: &tauri::AppHandle, text: &str, secs: u64) -> Result<(), String> {
     #[cfg(windows)]
     {
         let _ = app;
         let seq = clip::copy(text)?;
+        set_pending(seq as u64);
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(secs));
             clip::clear_if_unchanged(seq);
@@ -485,6 +520,7 @@ pub fn copy_secret(app: &tauri::AppHandle, text: &str, secs: u64) -> Result<(), 
     {
         let _ = app;
         let id = linux_clip::copy(text)?;
+        set_pending(id);
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(secs));
             linux_clip::clear_if_unchanged(id);

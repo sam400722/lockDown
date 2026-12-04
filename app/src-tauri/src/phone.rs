@@ -133,6 +133,13 @@ pub fn write_link(app: &AppHandle, link: &str, kf: &[u8; KEY_FILE_LEN]) -> Res<(
 /// Each copy's number: a clear only happens if nothing was copied by lockDown since.
 static COPIES: AtomicU64 = AtomicU64::new(0);
 
+/// Clears lockDown's copied password now (on lock and exit), if the clipboard still holds it.
+pub fn clear_copied_now(app: &AppHandle) {
+    if COPIES.load(Ordering::SeqCst) > 0 {
+        let _: Res<serde_json::Value> = call(app, "clearIfOurs", "");
+    }
+}
+
 /// Copies a password marked sensitive, and clears it after `secs` if it's still lockDown's latest copy.
 pub fn copy_secret(app: &AppHandle, text: &str, secs: u64) -> Res<()> {
     let _: serde_json::Value = call(app, "copySensitive", text)?;

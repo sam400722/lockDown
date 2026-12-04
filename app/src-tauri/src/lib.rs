@@ -764,9 +764,11 @@ fn restore_key_file(app: AppHandle, s: State<AppState>, words_slot: String, key_
     Ok(())
 }
 
-/// Drops the unlocked vault; its keys, key file and items are wiped from memory as it goes.
+/// Drops the unlocked vault; its keys, key file and items are wiped from memory as it goes, and a password copied
+/// in the last 30 seconds is cleared from the clipboard now rather than when its timer runs out.
 #[tauri::command]
-fn lock(s: State<AppState>) {
+fn lock(app: AppHandle, s: State<AppState>) {
+    secure::clear_copied_now(&app);
     if let Ok(mut g) = s.vault.lock() {
         *g = None;
     }
@@ -986,7 +988,7 @@ fn make_alias(s: State<AppState>) -> Res<String> {
 /// "Turn off lockDown": drops the vault (wiping its keys) and quits.
 #[tauri::command]
 fn quit(app: AppHandle, s: State<AppState>) {
-    lock(s);
+    lock(app.clone(), s);
     app.exit(0);
 }
 
@@ -1261,8 +1263,15 @@ pub fn run() {
             make_alias,
             quit
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running lockDown");
+        .build(tauri::generate_context!())
+        .expect("error while starting lockDown")
+        // However the app ends (Turn off, the window's close button, the system logging out), a password still on
+        // the clipboard from the last 30 seconds goes with it.
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                secure::clear_copied_now(app);
+            }
+        });
 }
 
 #[cfg(test)]
