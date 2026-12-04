@@ -81,6 +81,8 @@ button.go:focus-visible { outline: 1px dotted #fff; outline-offset: 2px; }
 .strength span { font-size: 11px; color: #fff; }
 .forgot { display: block; margin: 14px 0 0 68px; font-size: 11px; color: #fff; }
 .forgot:hover { color: #ffe8a8; }
+.x11Warn { margin: 14px 0 0 68px; max-width: 300px; padding: 6px 8px; font-size: 11px; line-height: 1.4; color: #000;
+  background: #ffffe1; border: 1px solid #000; }
 .dialog .resetWord { width: 100%; margin-top: 8px; font-family: monospace; letter-spacing: 1px; }
 .dialog .resetErr { color: #a00; font-size: 11px; min-height: 14px; margin: 4px 0 0; }
 .unlocking { font-family: var(--brand); font-size: 48px; font-style: italic; color: #fff; padding-left: 12px; }

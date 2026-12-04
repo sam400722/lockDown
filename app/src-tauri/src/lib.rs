@@ -544,10 +544,35 @@ struct Status {
     mobile: bool,
     /// Whether the window can be hidden from screenshots here (Windows); the page hides the switch otherwise.
     capture_guard: bool,
+    /// Linux: the window runs on X11 (an X11 session, or XWayland), where any program can read every keystroke.
+    x11: bool,
     /// Where the key file was found, if it was.
     key_file: Option<String>,
     /// Debug builds only: a folder where tests have the key file made without the save dialog.
     test_key_dir: Option<String>,
+}
+
+/// Linux: whether lockDown's window is on X11. On X11 every program can read every keystroke and the screen (the
+/// protocol has no isolation between apps), so a keylogger needs no special rights. Wayland isolates apps from each
+/// other. GTK uses Wayland when `WAYLAND_DISPLAY` is set, unless `GDK_BACKEND` puts x11 first; on XWayland the
+/// window is an X11 window, and other X11 programs can read keys typed into it.
+fn on_x11() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        x11_from(std::env::var("WAYLAND_DISPLAY").ok().as_deref(), std::env::var("GDK_BACKEND").ok().as_deref())
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn x11_from(wayland_display: Option<&str>, gdk_backend: Option<&str>) -> bool {
+    let first_backend = gdk_backend.and_then(|b| b.split(',').map(str::trim).find(|s| !s.is_empty()));
+    match first_backend {
+        Some(b) if b.starts_with("x11") => true,
+        Some(b) if b.starts_with("wayland") => false,
+        _ => wayland_display.is_none_or(|d| d.trim().is_empty()),
+    }
 }
 
 #[tauri::command]
@@ -560,6 +585,7 @@ fn status(s: State<AppState>) -> Status {
         unlocked: s.vault.lock().map(|g| g.is_some()).unwrap_or(false),
         mobile: cfg!(any(target_os = "android", target_os = "ios")),
         capture_guard: harden::can_exclude_from_capture(),
+        x11: on_x11(),
         key_file: if version < 2 {
             None
         } else if cfg!(target_os = "android") {
@@ -1625,6 +1651,18 @@ mod tests {
         only_me(&elsewhere.join("export.lockdown"));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&elsewhere);
+    }
+
+    #[test]
+    fn x11_is_recognised_including_xwayland() {
+        assert!(x11_from(None, None), "no Wayland display: an X11 session");
+        assert!(x11_from(Some(""), None));
+        assert!(!x11_from(Some("wayland-0"), None), "a Wayland session");
+        assert!(x11_from(Some("wayland-0"), Some("x11")), "forced onto XWayland: still X11");
+        assert!(x11_from(Some("wayland-0"), Some(" x11,wayland")));
+        assert!(!x11_from(Some("wayland-0"), Some("wayland,x11")));
+        assert!(!x11_from(None, Some("wayland")), "GTK told to use Wayland");
+        assert!(!x11_from(Some("wayland-0"), Some("")), "an empty GDK_BACKEND changes nothing");
     }
 
     #[test]

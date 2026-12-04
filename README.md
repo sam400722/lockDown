@@ -137,6 +137,9 @@ from Windows:
 - *Locks before sleep and hibernation,* and when the session locks, through logind (systemd or elogind): a
   hibernation image is all of RAM on disk, so the vault is locked before it's written. Without logind the
   other auto-locks still apply.
+- *X11 warning:* on X11, including apps forced onto XWayland, any program can read every keystroke, your master
+  password included. The lock screen says so whenever lockDown runs there. Use a Wayland session if your desktop
+  offers one: Wayland keeps apps from reading each other's keys.
 - *No screenshot blocking:* X11 lets any program read the screen, so the switch is hidden. On Wayland, screen capture
   already asks you first (a portal), so there's nothing for lockDown to add.
 

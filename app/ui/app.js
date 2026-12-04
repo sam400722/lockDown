@@ -220,6 +220,8 @@ async function showLock() {
   mode = !st.exists ? "create" : st.version === 1 ? "upgrade" : "unlock";
   const creating = mode === "create";
   $("forgot").classList.toggle("hidden", creating);
+  // Linux on X11: every program can read the keyboard, so say so where the master password is typed.
+  $("x11Warn").classList.toggle("hidden", !st.x11);
   keyFilePath = st.keyFile || null;
   setTitle(creating ? "New vault" : mode === "upgrade" ? "Upgrade" : "Locked");
   $("pw2Row").classList.toggle("hidden", !creating);
