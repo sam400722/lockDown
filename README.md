@@ -52,6 +52,10 @@ quiet swap of the app itself.
 comes with Windows 10/11. Double-click `run.bat`, or from a terminal `run.bat` (open), `run.bat build` (installer),
 `run.bat test`.
 
+The installer asks whether to install for you only or for all users. **For all users** (needs administrator) puts
+lockDown in Program Files, where a program running as you can't swap it for a copy that records your password.
+That's the same reason as `install-system` on Linux. For you only, it goes in your own AppData, where it can be swapped.
+
 **Android:** see [Build](#build) (JDK 21, Android SDK 36+, NDK 30, Tauri CLI 2).
 
 ## What works today (v0.4, desktop)
@@ -85,7 +89,11 @@ comes with Windows 10/11. Double-click `run.bat`, or from a terminal `run.bat` (
 - **Copying** goes straight from Rust to the clipboard, marked so Windows keeps it out of clipboard history and
   cloud sync, and is cleared after 30 s, or at once when the vault locks or the app closes. Auto-lock after 5 min
   idle or 1 min in the background, kept by Rust too, so it still happens if the page's timers stop (a phone app in
-  the background, a hung page).
+  the background, a hung page). It also **locks before sleep or hibernation and when you lock the screen**
+  (Win+L): a hibernation file is all of RAM on disk.
+- **Everything lockDown writes is yours alone:** the vault, its records and settings, and exports and key files
+  wherever you save them, get an access list with only your account on it (Windows), or mode 0600 (Linux). Other
+  accounts on the PC can't read them. A FAT-formatted USB stick has no permissions to set.
 - **Other programs can't read lockDown's memory or inject code into it** (they can only see it running and end it),
   DLLs aren't loaded from the current folder, and the window is **hidden from screenshots and screen sharing**
   (Tools > "Allow screenshots" to turn that off). An administrator can still get past the first.

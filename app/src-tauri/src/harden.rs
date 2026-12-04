@@ -35,6 +35,13 @@ pub fn can_exclude_from_capture() -> bool {
     cfg!(windows)
 }
 
+/// Windows: makes a file or folder readable and writable only by the user (see `imp::private_path`). Unix uses
+/// file modes instead (lib.rs `make_private`).
+#[cfg(windows)]
+pub use imp::private_path;
+#[cfg(all(windows, test))]
+pub use imp::{token_user, user_sid};
+
 /// Turns 3 on or off for a window.
 pub fn exclude_from_capture(window: &tauri::WebviewWindow, on: bool) -> Result<(), String> {
     imp::exclude_from_capture(window, on)
@@ -43,14 +50,14 @@ pub fn exclude_from_capture(window: &tauri::WebviewWindow, on: bool) -> Result<(
 #[cfg(windows)]
 mod imp {
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, HWND};
-    use windows_sys::Win32::Security::Authorization::{SetSecurityInfo, SE_KERNEL_OBJECT};
+    use windows_sys::Win32::Security::Authorization::{SetNamedSecurityInfoW, SetSecurityInfo, SE_FILE_OBJECT, SE_KERNEL_OBJECT};
     use windows_sys::Win32::Security::{
-        AddAccessAllowedAce, CreateWellKnownSid, GetLengthSid, GetTokenInformation, InitializeAcl, TokenUser,
-        WinCreatorOwnerRightsSid, ACL, ACL_REVISION, DACL_SECURITY_INFORMATION, SECURITY_MAX_SID_SIZE, TOKEN_QUERY,
-        TOKEN_USER,
+        AddAccessAllowedAce, AddAccessAllowedAceEx, CreateWellKnownSid, GetLengthSid, GetTokenInformation, InitializeAcl,
+        TokenUser, WinCreatorOwnerRightsSid, ACL, ACL_REVISION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
+        OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION, PSID, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER,
     };
     use windows_sys::Win32::System::LibraryLoader::SetDllDirectoryW;
-    use windows_sys::Win32::Storage::FileSystem::{SetSearchPathMode, READ_CONTROL};
+    use windows_sys::Win32::Storage::FileSystem::{SetSearchPathMode, FILE_ALL_ACCESS, READ_CONTROL};
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
     };
@@ -62,23 +69,65 @@ mod imp {
     /// PROCESS_CREATE_THREAD, PROCESS_DUP_HANDLE and WRITE_DAC among them.
     pub const USER_RIGHTS: u32 = PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE;
 
-    pub fn protect_process() -> Result<(), String> {
+    /// Our token's TOKEN_USER (u64 storage keeps it aligned); the user's SID is `user_sid(&buf)`.
+    pub fn token_user() -> Result<Vec<u64>, String> {
         unsafe {
-            // The user's SID, from our own token.
             let mut token: HANDLE = std::ptr::null_mut();
             if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
                 return Err("can't open the process token".into());
             }
             let mut need = 0u32;
             GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut need);
-            // u64 storage keeps TOKEN_USER aligned.
             let mut buf = vec![0u64; (need as usize).div_ceil(8).max(1)];
             let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), need, &mut need);
             CloseHandle(token);
             if ok == 0 {
                 return Err("can't read the process token".into());
             }
-            let user_sid = (*(buf.as_ptr() as *const TOKEN_USER)).User.Sid;
+            Ok(buf)
+        }
+    }
+
+    pub fn user_sid(token_user: &[u64]) -> PSID {
+        unsafe { (*(token_user.as_ptr() as *const TOKEN_USER)).User.Sid }
+    }
+
+    /// Gives a file or folder an access list with one entry, the user, and no inherited ones: the Windows form of
+    /// Unix's 0600/0700. A folder's entry is inherited by what's inside it.
+    pub fn private_path(path: &std::path::Path) -> Result<(), String> {
+        use std::os::windows::ffi::OsStrExt as _;
+        let tu = token_user()?;
+        let sid = user_sid(&tu);
+        let inherit = if path.is_dir() { OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE } else { 0 };
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        unsafe {
+            let size = (std::mem::size_of::<ACL>() as u32 + 12 + GetLengthSid(sid) + 3) & !3;
+            let mut acl = vec![0u32; size as usize / 4];
+            let pacl = acl.as_mut_ptr() as *mut ACL;
+            if InitializeAcl(pacl, size, ACL_REVISION) == 0 || AddAccessAllowedAceEx(pacl, ACL_REVISION, inherit, FILE_ALL_ACCESS, sid) == 0 {
+                return Err("can't build the access list".into());
+            }
+            let r = SetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                pacl,
+                std::ptr::null(),
+            );
+            if r != ERROR_SUCCESS {
+                return Err(format!("can't set the access list (error {r})"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn protect_process() -> Result<(), String> {
+        unsafe {
+            // The user's SID, from our own token.
+            let tu = token_user()?;
+            let user_sid = user_sid(&tu);
 
             // OWNER RIGHTS: without this ACE the owner (the user) could always read and rewrite the access list,
             // so a program could simply put the old one back. With it, the owner gets only READ_CONTROL.

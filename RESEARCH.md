@@ -147,7 +147,7 @@ What attackers commonly try against a vault, and where lockDown stands. Each one
 | **Fake or tampered app** (repackaged APK, swapped .exe) | APK is signed with our own key. To do: sign the Windows installer, publish checksums, have the app check its own signature on Android. |
 | **Supply chain** (a malicious dependency update) | `Cargo.lock` pins versions. To do: `cargo audit` and `cargo vet` in CI, keep the dependency list short. |
 | **Brute force on the unlock screen** | Every attempt costs a full Argon2 run. To do: increasing delay after failures (honestly cosmetic against someone who has the file itself). |
-| **Cold boot / physical access while unlocked** | Auto-lock limits the window. To do: lock on sleep, screen lock and USB/device events. |
+| **Cold boot / physical access while unlocked** | Auto-lock limits the window, and the desktop locks before sleep or hibernation and on screen lock (Windows: power and session messages; Linux: logind). To do: USB/device events. |
 
 ---
 

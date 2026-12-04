@@ -13,6 +13,9 @@ mod phone;
 mod secure;
 #[cfg(target_os = "linux")]
 mod sleep;
+#[cfg(windows)]
+#[path = "sleep_windows.rs"]
+mod sleep;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -175,9 +178,9 @@ fn read_vault(path: &Path) -> Res<Vec<u8>> {
 
 // ---------------------------------------------------------------------------------------------- private files
 
-/// Writes a file only its owner can read or change (Unix: mode 0600; on Windows the user's profile folders are
-/// already private). Used for everything lockDown writes: the vault and its temporary file, rollback records, the
-/// key-file memo and settings. A file system without Unix permissions (a FAT USB stick) just ignores the mode.
+/// Writes a file only its owner can read or change (Unix: mode 0600; Windows: an access list with only the user,
+/// see harden.rs `private_path`). Used for everything lockDown writes: the vault and its temporary file, rollback
+/// records, the key-file memo and settings. A file system without permissions (a FAT USB stick) just ignores it.
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut o = std::fs::OpenOptions::new();
@@ -189,8 +192,8 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     f.write_all(bytes)
 }
 
-/// Unix: makes an existing file owner-only (0600) or folder owner-only (0700). Best effort: a file system without
-/// Unix permissions refuses, and that's fine.
+/// Makes an existing file owner-only (Unix 0600) or folder owner-only (0700; on Windows what's inside inherits it).
+/// Best effort: a file system without permissions refuses, and that's fine.
 fn make_private(path: &Path) {
     #[cfg(unix)]
     {
@@ -198,7 +201,9 @@ fn make_private(path: &Path) {
         let mode = if path.is_dir() { 0o700 } else { 0o600 };
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let _ = harden::private_path(path);
+    #[cfg(not(any(unix, windows)))]
     let _ = path;
 }
 
@@ -516,6 +521,8 @@ fn write_key_file(dir: &Path, path: &Path, kf: &[u8; KEY_FILE_LEN]) -> Res<()> {
         } else {
             format!("can't write the key file there: {e}")
         })?;
+    #[cfg(windows)]
+    make_private(path); // before anything is written (the Unix mode above applies at creation)
     f.write_all(&encode_key_file(kf)).map_err(err)?;
     f.sync_all().map_err(err)?;
     drop(f);
@@ -1135,6 +1142,8 @@ fn write_export_file(at: &Path, bytes: &[u8]) -> Res<()> {
     } else {
         format!("can't write there: {e}")
     })?;
+    #[cfg(windows)]
+    make_private(&path); // before anything is written (the Unix mode above applies at creation)
     f.write_all(bytes).map_err(err)?;
     f.sync_all().map_err(err)
 }
@@ -1296,7 +1305,8 @@ pub fn run() {
                 lock_at: Mutex::new(None),
             });
             watch_idle(app.handle().clone());
-            #[cfg(target_os = "linux")]
+            // Lock before sleep or hibernation and when the session or screen is locked (sleep.rs, sleep_windows.rs).
+            #[cfg(any(target_os = "linux", windows))]
             {
                 let h = app.handle().clone();
                 sleep::watch(move |_why| {
@@ -1522,6 +1532,73 @@ mod tests {
         assert_eq!(std::fs::read(&new).unwrap(), b"again");
         assert!(same_drive(&dir, &new));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows: (protected, entries) of a path's access list, each entry as (is the user, access mask).
+    #[cfg(windows)]
+    fn access_list(p: &Path) -> (bool, Vec<(bool, u32)>) {
+        use std::os::windows::ffi::OsStrExt as _;
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+        use windows_sys::Win32::Security::{
+            AclSizeInformation, EqualSid, GetAce, GetAclInformation, GetSecurityDescriptorControl, ACCESS_ALLOWED_ACE, ACL,
+            ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
+        };
+        let tu = harden::token_user().unwrap();
+        let me = harden::user_sid(&tu);
+        let wide: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+        unsafe {
+            let mut dacl: *mut ACL = std::ptr::null_mut();
+            let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            let r = GetNamedSecurityInfoW(wide.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, std::ptr::null_mut(),
+                std::ptr::null_mut(), &mut dacl, std::ptr::null_mut(), &mut sd);
+            assert_eq!(r, 0, "reading the access list of {}", p.display());
+            let (mut control, mut rev) = (0u16, 0u32);
+            GetSecurityDescriptorControl(sd, &mut control, &mut rev);
+            let mut info: ACL_SIZE_INFORMATION = std::mem::zeroed();
+            GetAclInformation(dacl, (&mut info as *mut ACL_SIZE_INFORMATION).cast(), std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32, AclSizeInformation);
+            let mut entries = vec![];
+            for i in 0..info.AceCount {
+                let mut ace: *mut core::ffi::c_void = std::ptr::null_mut();
+                GetAce(dacl, i, &mut ace);
+                let a = ace as *const ACCESS_ALLOWED_ACE;
+                let sid = std::ptr::addr_of!((*a).SidStart) as *mut core::ffi::c_void;
+                entries.push((EqualSid(sid, me) != 0, (*a).Mask));
+            }
+            LocalFree(sd as _);
+            (control & SE_DACL_PROTECTED != 0, entries)
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn files_and_folders_are_owner_only_on_windows() {
+        use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+        let only_me = |p: &Path| {
+            let (protected, entries) = access_list(p);
+            assert!(protected, "{} still inherits other entries", p.display());
+            assert_eq!(entries, vec![(true, FILE_ALL_ACCESS)], "{}", p.display());
+        };
+        let dir = temp_dir("private");
+        let old = dir.join("from-an-old-version");
+        std::fs::write(&old, b"x").unwrap();
+        assert!(access_list(&old).1.len() > 1, "a new temp file inherits several entries (SYSTEM, Administrators, you)");
+        make_folder_private(&dir);
+        only_me(&dir);
+        only_me(&old);
+        let new = dir.join("new");
+        write_private(&new, b"secret").unwrap();
+        only_me(&new);
+        assert_eq!(std::fs::read(&new).unwrap(), b"secret");
+        // Key files and exports, written outside the data folder.
+        let elsewhere = temp_dir("private-elsewhere");
+        let kf_path = elsewhere.join("k.ldkey");
+        write_key_file(&dir, &kf_path, &KF).unwrap();
+        only_me(&kf_path);
+        write_export_file(&elsewhere.join("export"), b"sealed").unwrap();
+        only_me(&elsewhere.join("export.lockdown"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&elsewhere);
     }
 
     #[test]

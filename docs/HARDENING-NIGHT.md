@@ -61,7 +61,7 @@ clear, paste into lockDown's search box, and the app dies (exit 139). So **0.4.0
   files can also copy the vault and guess offline, where the key derivation cost is what slows them down. The wait
   is for someone at the keyboard.
 - **Screen capture on Linux.** X11 can't block it. Wayland already asks you first. Windows already blocks it.
-- **Windows: lock before sleep.** Not done. It needs a window-message hook I can't test without Windows. The
+- **Windows: lock before sleep.** Done later on Windows (`sleep_windows.rs`): it locks on sleep, hibernation and screen lock. Owner-only files and the all-users installer were added there too. Original note: not done. It needs a window-message hook I can't test without Windows. The
   page's wall-clock check still locks on wake if the time ran out.
 - **Code-signing Windows and Android installers, and in-app updates.** Signing needs a certificate you'd buy or
   choose. In-app updates would need network code, which the app deliberately doesn't have. The minisign signatures
