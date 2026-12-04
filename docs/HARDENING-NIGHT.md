@@ -22,6 +22,23 @@ on `main` yet. Every commit after it builds on it.
 | 9 | **Sleep and hibernation (Linux)** | Locks before suspend or hibernate (a hibernation image is all of RAM on disk) and when the session locks, through logind. Holds a short "delay" so the lock finishes first. | `8334661` | Signals sent to a private D-Bus in the test app: both locked it. On the real system bus, `systemd-inhibit --list` showed lockDown's delay. | Yes |
 | 10 | **Leaking your user name in packages** | Release binaries contained your home folder path 301 times (`/home/<you>/...` in panic messages). Release builds now map those paths to `~` and `.`. | `a29c5c6` | Release build with the new settings: 301 → 1. The one left is the app folder, which Tauri's own code generation writes in, out of reach of the compiler's path mapping. Windows: only applied if your user folder name has no space. | Yes |
 
+## Added the next day: Wycheproof
+
+`core/tests/wycheproof.rs` runs [Project Wycheproof](https://github.com/C2SP/wycheproof)'s test cases against the
+exact library types lockDown's encryption uses. All 1,150 pass:
+
+| Building block | Where lockDown uses it | Passed |
+|---|---|---|
+| AES-GCM-SIV, aws-lc-rs | layer 1 of the seal | 202/202 |
+| AES-GCM-SIV, RustCrypto | the standard vault's outer layer | 202/202 |
+| XChaCha20-Poly1305 | layer 2; the standard vault's inner layer; memory sealing | 315/315 |
+| HMAC-SHA3-512 | the seal's outer MAC | 174/174 |
+| HMAC-SHA-512 | the seal's key commitment | 174/174 |
+| HKDF-SHA-512 | key derivation | 83/83 |
+
+To check the test isn't empty, I corrupted one expected answer in two of the files, and the run failed on exactly
+those. Not in Wycheproof: Serpent and Threefish (already checked against published vectors), Argon2id and scrypt.
+
 ## A bug found along the way
 
 **Linux: pasting into lockDown after its clipboard was cleared crashed the app (segfault).** `arboard`'s `clear()`
