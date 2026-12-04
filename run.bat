@@ -25,6 +25,9 @@ if /i "%MODE%"=="run" (
     goto :end
 )
 if /i "%MODE%"=="build" (
+    rem File paths built into the binary name your user folder, and so your user name: shown as ~ and . instead.
+    rem Skipped if the folder name has a space (RUSTFLAGS splits on spaces).
+    if "%USERPROFILE: =%"=="%USERPROFILE%" set "RUSTFLAGS=--remap-path-prefix=%USERPROFILE%=~ --remap-path-prefix=%CD%=."
     pushd app\src-tauri
     cargo tauri build -- --locked
     popd

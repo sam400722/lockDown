@@ -24,6 +24,13 @@ if ! pkg-config --exists webkit2gtk-4.1 2>/dev/null; then
     exit 1
 fi
 have_tauri() { cargo tauri --version >/dev/null 2>&1; }
+# Release builds: file paths built into the binary (panic messages) name your home folder, and so your user name.
+# These turn them into ~ and . (the repo), so a package you hand out doesn't carry them. CARGO_ENCODED_RUSTFLAGS
+# keeps a path with spaces in one piece. The more specific one comes last: rustc applies the last that matches.
+release_paths() {
+    export CARGO_ENCODED_RUSTFLAGS
+    CARGO_ENCODED_RUSTFLAGS="$(printf -- '--remap-path-prefix=%s=~\x1f--remap-path-prefix=%s=.' "$HOME" "$PWD")"
+}
 desktop_entry() {
     cat <<EOF
 [Desktop Entry]
@@ -50,11 +57,13 @@ case "${1:-run}" in
         ;;
     build)
         have_tauri || { echo 'The Tauri CLI is missing. Install it with: cargo install tauri-cli --version "^2" --locked'; exit 1; }
+        release_paths
         (cd app/src-tauri && cargo tauri build -- --locked)
         find target/release/bundle -maxdepth 2 -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \)
         ;;
     install)
         # Just for you: the app in ~/.local/bin and a launcher in your applications menu. Re-run after updating.
+        release_paths
         cargo build --release --locked -p lockdown
         install -Dm755 target/release/lockdown "$HOME/.local/bin/lockdown"
         install -Dm644 app/src-tauri/icons/128x128.png "$HOME/.local/share/icons/hicolor/128x128/apps/lockdown.png"
@@ -68,6 +77,7 @@ case "${1:-run}" in
     install-system)
         # Built as you, installed as root: a program running as you can't swap the binary for one that records your
         # password (it could with the ~/.local/bin copy). Removes that copy and its launcher so they can't shadow it.
+        release_paths
         cargo build --release --locked -p lockdown
         sudo install -Dm755 -o root -g root target/release/lockdown /usr/local/bin/lockdown
         sudo install -Dm644 -o root -g root app/src-tauri/icons/128x128.png /usr/local/share/icons/hicolor/128x128/apps/lockdown.png
