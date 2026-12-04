@@ -18,7 +18,7 @@ use std::sync::Mutex;
 
 use base64::Engine as _;
 use lockdown_core::{
-    decode_key_file, encode_key_file, file_version, generate_password, is_secret_name, key_file_fingerprint, new_key_file, Field, Item,
+    decode_key_file, encode_key_file, file_version, generate_alias, generate_password, is_secret_name, key_file_fingerprint, new_key_file, Item,
     Kdf, KeyFile, MergeReport, Seen, Vault, CURRENT_VERSION, KEY_FILE_LEN,
 };
 use serde::{Deserialize, Serialize};
@@ -283,18 +283,40 @@ fn find_key_file(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Top folders of drives other than the system drive (on Windows D: to Z:; elsewhere, none yet).
+/// Top folders of drives other than the system drive: on Windows D: to Z:; on Linux whatever is mounted under
+/// `/run/media/<user>` (udisks, most desktops), `/media/<user>`, `/media` and `/mnt`; elsewhere none yet.
 fn other_drive_roots() -> Vec<PathBuf> {
-    if !cfg!(windows) {
-        return Vec::new();
+    if cfg!(windows) {
+        let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()).to_uppercase();
+        return ('D'..='Z')
+            .map(|c| format!("{c}:"))
+            .filter(|d| *d != system)
+            .map(|d| PathBuf::from(format!("{d}\\")))
+            .filter(|p| p.exists())
+            .collect();
     }
-    let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()).to_uppercase();
-    ('D'..='Z')
-        .map(|c| format!("{c}:"))
-        .filter(|d| *d != system)
-        .map(|d| PathBuf::from(format!("{d}\\")))
-        .filter(|p| p.exists())
-        .collect()
+    if cfg!(target_os = "linux") {
+        let user = std::env::var("USER").or_else(|_| std::env::var("LOGNAME")).unwrap_or_default();
+        let mut parents = Vec::new();
+        if !user.is_empty() {
+            parents.push(PathBuf::from("/run/media").join(&user));
+            parents.push(PathBuf::from("/media").join(&user));
+        }
+        parents.push(PathBuf::from("/media"));
+        parents.push(PathBuf::from("/mnt"));
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for parent in parents {
+            let Ok(entries) = std::fs::read_dir(&parent) else { continue };
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() && !roots.contains(&p) {
+                    roots.push(p);
+                }
+            }
+        }
+        return roots;
+    }
+    Vec::new()
 }
 
 /// Refuses to put a key file inside the app's own data folder, next to the vault, where it would protect nothing.
@@ -340,6 +362,8 @@ struct Status {
     version: u8,
     unlocked: bool,
     mobile: bool,
+    /// Whether the window can be hidden from screenshots here (Windows); the page hides the switch otherwise.
+    capture_guard: bool,
     /// Where the key file was found, if it was.
     key_file: Option<String>,
     /// Debug builds only: a folder where tests have the key file made without the save dialog.
@@ -355,6 +379,7 @@ fn status(s: State<AppState>) -> Status {
         version,
         unlocked: s.vault.lock().map(|g| g.is_some()).unwrap_or(false),
         mobile: cfg!(any(target_os = "android", target_os = "ios")),
+        capture_guard: harden::can_exclude_from_capture(),
         key_file: if version < 2 {
             None
         } else if cfg!(target_os = "android") {
@@ -536,7 +561,17 @@ struct ItemView {
     title: String,
     favorite: bool,
     modified: i64,
-    fields: Vec<Field>,
+    fields: Vec<FieldView>,
+}
+
+/// A field as the item list shows it: a password's value never comes along, only whether it has one, so an empty
+/// password field isn't drawn as dots (its length is never sent; the dots are random).
+#[derive(Serialize)]
+struct FieldView {
+    name: String,
+    value: String,
+    secret: bool,
+    filled: bool,
 }
 
 #[tauri::command]
@@ -556,7 +591,12 @@ fn list_items(s: State<AppState>) -> Res<Vec<ItemView>> {
                     .map(|f| {
                         // Passwords are sealed in the vault, so their value is already empty here.
                         let secret = is_secret_name(&f.name);
-                        Field::new(f.name.clone(), if secret { String::new() } else { f.value.clone() }, secret)
+                        FieldView {
+                            name: f.name.clone(),
+                            value: if secret { String::new() } else { f.value.clone() },
+                            secret,
+                            filled: f.has_value(),
+                        }
                     })
                     .collect(),
             })
@@ -602,7 +642,12 @@ fn copy_field(app: AppHandle, s: State<AppState>, id: String, field: usize) -> R
 /// Saves an item. Its password fields come empty from the page; `secret_slots` maps a field's index to the
 /// password box holding its new value. A password field with no new value keeps its password (Vault::upsert).
 #[tauri::command]
-fn save_item(s: State<AppState>, mut item: Item, secret_slots: Option<HashMap<usize, String>>) -> Res<String> {
+fn save_item(
+    s: State<AppState>,
+    mut item: Item,
+    secret_slots: Option<HashMap<usize, String>>,
+    kept_secrets: Option<HashMap<usize, usize>>,
+) -> Res<String> {
     for (i, slot) in secret_slots.unwrap_or_default() {
         let value = s.inputs.take(&slot)?;
         if let Some(f) = item.fields.get_mut(i) {
@@ -615,10 +660,27 @@ fn save_item(s: State<AppState>, mut item: Item, secret_slots: Option<HashMap<us
         f.secret = is_secret_name(&f.name);
     }
     with_vault(&s, |v| {
+        keep_moved_secrets(v, &mut item, &kept_secrets.unwrap_or_default());
         let id = v.upsert(item).map_err(err)?;
         save(&s, v)?;
         Ok(id)
     })
+}
+
+/// Fields can be dragged into a new order. An unchanged password arrives empty, with `kept` saying which field of
+/// the saved item it was (new index -> saved index), so it keeps its own password even when two fields share a
+/// name and swap places (upsert alone would keep passwords by name and position). Only password fields of the same
+/// name are filled this way; the value is sealed again by upsert.
+fn keep_moved_secrets(v: &Vault, item: &mut Item, kept: &HashMap<usize, usize>) {
+    let Some(old) = v.get(&item.id) else { return };
+    for (&new_i, &old_i) in kept {
+        let (Some(f), Some(prev)) = (item.fields.get_mut(new_i), old.fields.get(old_i)) else { continue };
+        if f.value.is_empty() && is_secret_name(&f.name) && f.name == prev.name {
+            if let Some(secret) = v.secret(&item.id, old_i) {
+                f.value = secret.to_string(); // sealed (and this copy wiped) by upsert
+            }
+        }
+    }
 }
 
 #[tauri::command]
@@ -627,6 +689,31 @@ fn delete_item(s: State<AppState>, id: String) -> Res<()> {
         v.delete(&id).map_err(err)?;
         save(&s, v)
     })
+}
+
+// ---------------------------------------------------------------------------------------------- email aliases
+
+/// The domain email aliases are made on (empty until set). Kept inside the vault, so only while unlocked.
+#[tauri::command]
+fn get_alias_domain(s: State<AppState>) -> Res<String> {
+    with_vault(&s, |v| Ok(v.alias_domain().to_string()))
+}
+
+/// Sets the alias domain (an empty string clears it) and saves. Returns it tidied, as stored.
+#[tauri::command]
+fn set_alias_domain(s: State<AppState>, domain: String) -> Res<String> {
+    with_vault(&s, |v| {
+        let d = v.set_alias_domain(&domain).map_err(err)?;
+        save(&s, v)?;
+        Ok(d)
+    })
+}
+
+/// A new alias on the vault's alias domain, named after `hint` (the site's address or the item's title). Made
+/// here, offline: the alias service creates it when the first email arrives.
+#[tauri::command]
+fn make_alias(s: State<AppState>, hint: String) -> Res<String> {
+    with_vault(&s, |v| generate_alias(&hint, v.alias_domain()).map_err(err))
 }
 
 /// "Turn off lockDown": drops the vault (wiping its keys) and quits.
@@ -733,6 +820,16 @@ fn set_allow_screenshots(app: AppHandle, s: State<AppState>, allow: bool) -> Res
 
 // ---------------------------------------------------------------------------------------------- start
 
+/// `$XDG_STATE_HOME/<id>`, or `~/.local/state/<id>` (the XDG default).
+#[cfg(target_os = "linux")]
+fn linux_state_dir(identifier: &str) -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
+    Some(base.join(identifier))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     harden::safe_dll_search();
@@ -771,6 +868,14 @@ pub fn run() {
                 local_dir = d.into();
             } else if std::env::var_os("LOCKDOWN_TEST_DIR").is_some() {
                 local_dir = dir.with_extension("local");
+            }
+            // Linux: both resolve to ~/.local/share/<id>, so restoring that one folder would roll back both records.
+            // Keep the second record in the XDG state folder instead (~/.local/state/<id>), a separate tree.
+            #[cfg(target_os = "linux")]
+            if local_dir == dir {
+                if let Some(state) = linux_state_dir(&app.config().identifier) {
+                    local_dir = state;
+                }
             }
             // If both resolve to one folder (some platforms), keep the second record in its own subfolder anyway.
             if local_dir == dir {
@@ -816,6 +921,9 @@ pub fn run() {
             import_vault,
             get_settings,
             set_allow_screenshots,
+            get_alias_domain,
+            set_alias_domain,
+            make_alias,
             quit
         ])
         .run(tauri::generate_context!())
@@ -825,6 +933,7 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lockdown_core::Field;
 
     const KF: [u8; 32] = [0x4b; 32];
 
@@ -860,6 +969,38 @@ mod tests {
         for d in [&s.dir, &s.local_dir, &key.parent().unwrap().to_path_buf()] {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    #[test]
+    fn moved_password_fields_keep_their_own_passwords() {
+        let mut v = Vault::create(b"pw", &KF, Kdf::TEST).unwrap();
+        let item = Item {
+            kind: "login".into(),
+            title: "Two passwords".into(),
+            fields: vec![Field::new("Password", "first-pw", true), Field::new("Username", "me", false), Field::new("Password", "second-pw", true)],
+            id: String::new(),
+            favorite: false,
+            created: 0,
+            modified: 0,
+            deleted: false,
+        };
+        let id = v.upsert(item).unwrap();
+        // The form sends the fields dragged into a new order, the passwords unchanged (empty), and where each came from.
+        let mut moved = v.get(&id).unwrap().clone();
+        moved.fields = vec![Field::new("Password", "", true), Field::new("Password", "", true), Field::new("Username", "me", false)];
+        let kept = HashMap::from([(0, 2), (1, 0)]);
+        keep_moved_secrets(&v, &mut moved, &kept);
+        v.upsert(moved).unwrap();
+        assert_eq!(&*v.secret(&id, 0).unwrap(), "second-pw");
+        assert_eq!(&*v.secret(&id, 1).unwrap(), "first-pw");
+        assert_eq!(&*v.secret(&id, 2).unwrap(), "me");
+
+        // A field that isn't a password, or names that don't match, are left alone.
+        let mut odd = v.get(&id).unwrap().clone();
+        odd.fields = vec![Field::new("Username", "", false), Field::new("Password", "", true)];
+        keep_moved_secrets(&v, &mut odd, &HashMap::from([(0, 0), (1, 2)]));
+        assert_eq!(odd.fields[0].value, "");
+        assert_eq!(odd.fields[1].value, "");
     }
 
     #[test]

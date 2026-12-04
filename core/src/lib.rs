@@ -151,6 +151,11 @@ pub struct VaultData {
     /// Goes up by one on every save. Encrypted and authenticated with the items, so it can't be edited.
     #[serde(default)]
     pub generation: u64,
+    /// The domain email aliases are made on ([`generate_alias`]), such as `yourname.anonaddy.com`. Kept in the
+    /// encrypted body because it names the user's alias account. Left out of the file while empty, so a vault that
+    /// never uses aliases is written exactly as before.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub alias_domain: String,
 }
 
 /// What a device remembers about the newest copy of a vault it has opened, for [`Vault::check_rollback`].
@@ -266,7 +271,7 @@ fn protect_roots(r: Roots) -> Protected {
 impl Vault {
     /// A new, empty vault under `password` and `key_file`.
     pub fn create(password: &[u8], key_file: &[u8; KEY_FILE_LEN], kdf: Kdf) -> Result<Vault, Error> {
-        let data = VaultData { items: Vec::new(), vault_id: new_id(), generation: 0 };
+        let data = VaultData { items: Vec::new(), vault_id: new_id(), generation: 0, alias_domain: String::new() };
         Vault::with_data(password, key_file, kdf, data)
     }
 
@@ -501,6 +506,19 @@ impl Vault {
         Ok(id)
     }
 
+    /// The domain email aliases are made on; empty until the user sets one.
+    pub fn alias_domain(&self) -> &str {
+        &self.data.alias_domain
+    }
+
+    /// Sets (or, with an empty string, clears) the alias domain. Returns it as stored: trimmed, lowercased,
+    /// without a leading `@`. Refuses anything that isn't a plain domain name.
+    pub fn set_alias_domain(&mut self, domain: &str) -> Result<String, AliasError> {
+        let d = if domain.trim().is_empty() { String::new() } else { normalize_alias_domain(domain)? };
+        self.data.alias_domain = d.clone();
+        Ok(d)
+    }
+
     /// Deletes an item, wiping its contents and keeping only a tombstone.
     pub fn delete(&mut self, id: &str) -> Result<(), Error> {
         let slot = self.data.items.iter_mut().find(|i| i.id == id && !i.deleted).ok_or(Error::NotFound)?;
@@ -517,7 +535,12 @@ impl Vault {
     /// An export file of every item (and deletion) under its own password, the **same key file** (PARANOID.md
     /// 7.3) and fresh keys, for another device.
     pub fn export(&self, password: &[u8]) -> Result<Vec<u8>, Error> {
-        let data = VaultData { items: self.data.items.clone(), vault_id: new_id(), generation: 0 };
+        let data = VaultData {
+            items: self.data.items.clone(),
+            vault_id: new_id(),
+            generation: 0,
+            alias_domain: self.data.alias_domain.clone(),
+        };
         Ok(Vault::with_data(password, &self.key_file(), self.kdf, data)?.to_bytes())
     }
 
@@ -532,6 +555,10 @@ impl Vault {
             other.data.clone()
         };
         seal_all(&mut data);
+        // The alias domain comes along when this vault has none yet; an existing one is never overwritten.
+        if self.data.alias_domain.is_empty() && !data.alias_domain.is_empty() {
+            self.data.alias_domain = data.alias_domain.clone();
+        }
         Ok(self.merge(&data))
     }
 
@@ -676,6 +703,100 @@ pub fn generate_password(len: usize, symbols: bool) -> Zeroizing<String> {
             return Zeroizing::new(String::from_utf8(pw.to_vec()).expect("ascii"));
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------- email aliases
+
+/// Why an alias couldn't be made.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum AliasError {
+    #[error("set your alias domain first")]
+    NoDomain,
+    #[error("that isn't a domain name: use something like yourname.anonaddy.com or your own domain")]
+    BadDomain,
+    /// A domain the alias service shares between all its users, such as `anonaddy.me`: new addresses on it can
+    /// only be made on the service's website, never on the fly.
+    #[error("the domain {0} is shared by everyone on the service, so new aliases can't be made on it. Use your own username domain instead, like yourname.{0} (on addy.io it's on the Usernames page)")]
+    SharedDomain(String),
+}
+
+/// Domains alias services share between all their users. Addresses on them are made one at a time on the service's
+/// website (or through its API); mail to an address nobody made there is refused, so lockDown can't use them.
+const SHARED_ALIAS_DOMAINS: &[&str] = &[
+    "anonaddy.com", "anonaddy.me", "addy.io", "addymail.com", "4wrd.cc", "mailer.me", "spamfree.me", // addy.io
+    "simplelogin.com", "simplelogin.co", "simplelogin.fr", "aleeas.com", "slmails.com", "silomails.com", "slmail.me", // SimpleLogin
+    "passmail.net", "passmail.com", "passinbox.com", "passfwd.com", // Proton Pass
+    "duck.com", "mozmail.com", // DuckDuckGo, Firefox Relay
+];
+
+/// Trims, lowercases and checks an alias domain: two or more dot-separated labels of letters, digits and inner
+/// hyphens, 63 characters or fewer each, 253 in all, ending in a letter label (a top-level domain).
+///
+/// A whole address is accepted too (someone pasting one of their aliases): its domain is used. A domain the service
+/// shares between all its users is refused with [`AliasError::SharedDomain`], since aliases can't be made on it.
+pub fn normalize_alias_domain(domain: &str) -> Result<String, AliasError> {
+    let d = domain.trim().trim_start_matches('@');
+    let d = d.rsplit_once('@').map_or(d, |(_, after)| after);
+    let d = d.trim_end_matches('.').to_ascii_lowercase();
+    if SHARED_ALIAS_DOMAINS.contains(&d.as_str()) {
+        return Err(AliasError::SharedDomain(d));
+    }
+    let labels: Vec<&str> = d.split('.').collect();
+    let label_ok = |l: &&str| {
+        !l.is_empty()
+            && l.len() <= 63
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    let tld_ok = labels.last().is_some_and(|t| t.len() >= 2 && t.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'));
+    if d.len() > 253 || labels.len() < 2 || !labels.iter().all(label_ok) || !tld_ok {
+        return Err(AliasError::BadDomain);
+    }
+    Ok(d)
+}
+
+/// A short, lowercase name for the site an alias is for, from its web address or title: `https://www.github.com/x`
+/// gives `github`, `accounts.google.co.uk` gives `google`, "My Bank" gives `mybank`. Empty if nothing usable.
+pub fn alias_site_name(hint: &str) -> String {
+    let h = hint.trim().to_ascii_lowercase();
+    let h = h.split("://").last().unwrap_or("");
+    let host = h.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit('@').next().unwrap_or("").split(':').next().unwrap_or("");
+    let looks_like_host = host.contains('.') && !host.contains(' ');
+    let word = if looks_like_host {
+        let mut labels: Vec<&str> = host.split('.').filter(|l| !l.is_empty()).collect();
+        labels.pop(); // the top-level domain
+        // A two-part public suffix such as .co.uk or .com.au.
+        if labels.len() >= 2 && matches!(*labels.last().unwrap(), "co" | "com" | "org" | "net" | "ac" | "gov" | "edu" | "ne" | "or") {
+            labels.pop();
+        }
+        labels.last().copied().unwrap_or("").to_string()
+    } else {
+        h.to_string()
+    };
+    word.chars().filter(|c| c.is_ascii_alphanumeric()).take(16).collect()
+}
+
+/// A new email alias on `domain`: `<site>.<6 random characters>@domain`, or 10 random characters when there's no
+/// site name. The site name tells you who used or sold the address; the random part (30 bits or more) keeps the
+/// address from being guessed. The alias service creates the alias when its first email arrives, so nothing is
+/// sent anywhere to make it.
+pub fn generate_alias(hint: &str, domain: &str) -> Result<String, AliasError> {
+    if domain.trim().is_empty() {
+        return Err(AliasError::NoDomain);
+    }
+    let domain = normalize_alias_domain(domain)?;
+    // 32 characters with no look-alikes (0/o, 1/l): five bits each, so no character is likelier than another.
+    const SET: &[u8; 32] = b"abcdefghijkmnpqrstuvwxyz23456789";
+    let random = |n: usize| -> String {
+        let mut b = vec![0u8; n];
+        random_bytes(&mut b);
+        b.iter().map(|x| SET[(*x as usize) % 32] as char).collect()
+    };
+    let site = alias_site_name(hint);
+    let local = if site.is_empty() { random(10) } else { format!("{site}.{}", random(6)) };
+    Ok(format!("{local}@{domain}"))
 }
 
 #[cfg(test)]

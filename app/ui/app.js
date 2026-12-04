@@ -21,6 +21,8 @@ const TAB_NAMES = { all: "All items", login: "Logins", note: "Notes", identity: 
 const MULTILINE = new Set(["Note", "Notes", "Address"]);
 // Only password fields are secret (hidden until revealed, never sent to the list); every other field is shown as is.
 const isSecretName = (name) => /password/i.test(name);
+// Email fields get the alias button.
+const isEmailName = (name) => /^e-?mail( address)?$/i.test(name.trim());
 
 let st = { exists: false, mobile: false };
 let items = [], tab = "all", selected = null;
@@ -237,8 +239,9 @@ async function showLock() {
 /** A long path as drive + file name ("E:\…\lockDown.ldkey"); short paths stay whole. */
 function shortPath(p) {
   if (p.length <= 40) return p;
+  const sep = p.includes("\\") ? "\\" : "/";
   const parts = p.split(/[\\/]/);
-  return parts[0] + "\\…\\" + parts[parts.length - 1];
+  return parts[0] + sep + "…" + sep + parts[parts.length - 1];
 }
 
 /** The key-file line under the password: where it was found, or how to supply it. */
@@ -437,18 +440,26 @@ function backBtn() {
 }
 function showPane() { $("detail").parentElement.classList.add("showDetail"); }
 
+/** Dots standing in for a hidden saved password: a new random count (8 to 20) each time, unrelated to the real
+ * length (which the page never learns), so someone watching can't count characters. */
+function maskDots() {
+  const r = new Uint32Array(1);
+  crypto.getRandomValues(r);
+  return "•".repeat(8 + (r[0] % 13));
+}
+
 function openItem(id) {
   selected = id; renderList();
   const it = items.find((x) => x.id === id); if (!it) return;
   const kind = KINDS[it.kind] || KINDS.note;
   const fields = it.fields.map((f, i) => {
-    if (!f.secret && !f.value) return null;
-    const val = h("div", { class: "val" + (f.secret ? " secret" : ""), text: f.secret ? "••••••••••" : f.value });
+    if (f.secret ? !f.filled : !f.value) return null; // empty fields, passwords included, aren't shown
+    const val = h("div", { class: "val" + (f.secret ? " secret" : ""), text: f.secret ? maskDots() : f.value });
     let shown = false;
     const tools = [];
     if (f.secret) tools.push(iconBtn("eye", "Show", async () => {
       shown = !shown;
-      if (shown) val.replaceChildren(await secretCanvas({ id, field: i }, val)); else val.textContent = "••••••••••";
+      if (shown) val.replaceChildren(await secretCanvas({ id, field: i }, val)); else val.textContent = maskDots();
     }));
     tools.push(iconBtn("copy", "Copy", async () => {
       await invoke("copy_field", { id, field: i }); toast("Copied. The clipboard clears in 30 seconds.");
@@ -481,7 +492,9 @@ async function editItem(id, kindName) {
     : { id: "", kind: kindName, title: "", favorite: false, fields: KINDS[kindName].fields.map(([name, secret]) => ({ name, value: "", secret })) };
   const title = h("input", { type: "text", value: it.title, placeholder: "Title", id: "editTitle" });
   const box = h("div");
-  // A field's name is fixed once it exists; only a field added with "Add a field" gets a name box, so it can be
+  // The vault's alias domain (empty until set): an Email field holding an address on it starts with its alias switch on.
+  let aliasDomain = await invoke("get_alias_domain");
+  // A field's name is fixed once it exists; only a field added with "Other field" gets a name box, so it can be
   // named before saving.
   // `saved` is the field's index in the saved item, so "show" can draw the saved password when nothing new is typed.
   const row = (f, custom = false, saved = null) => {
@@ -489,10 +502,15 @@ async function editItem(id, kindName) {
       : h("div", { class: "nm label", text: f.name });
     const readName = () => (custom ? name.value : f.name).trim();
     const el = h("div", { class: "efield" });
-    let val, sbox = null, secretRow = false;
+    const grip = h("span", { class: "grip", role: "button", tabindex: "0", title: "Drag to move (or Alt+Up / Alt+Down)",
+      "aria-label": "Move this field: Alt+Up or Alt+Down" });
+    draggableRow(el, grip, box, syncAdd);
+    let val, sbox = null, secretRow = false, aliasRow = false;
+    let readValue = () => val.value; // the field's value as saved (an alias field shows only part of it)
     const build = () => {
       const nm = readName() || f.name, multi = MULTILINE.has(nm);
       secretRow = isSecretName(nm) && !multi;
+      aliasRow = !secretRow && !multi && isEmailName(nm);
       const tools = h("div", { class: "tools" });
       let cell;
       if (secretRow) {
@@ -516,57 +534,127 @@ async function editItem(id, kindName) {
         tools.append(iconBtn("dice", "Generate a password", () => genInto(sbox, showPeek)));
       } else {
         val = multi ? h("textarea", { placeholder: nm }) : h("input", { type: "text", placeholder: nm, "aria-label": nm, spellcheck: "false", autocomplete: "off" });
-        val.value = f.value; cell = val; sbox = null;
+        val.value = f.value; cell = val; sbox = null; readValue = () => val.value;
+        if (aliasRow) {
+          const a = aliasField(val, f.value);
+          cell = a.cell; readValue = a.value;
+          tools.append(a.toggle);
+        }
       }
-      tools.append(iconBtn("remove", "Remove this field", () => { if (sbox) sbox.clear(); el.remove(); syncEmail(); }));
-      el.replaceChildren(name, cell, tools);
+      tools.append(iconBtn("remove", "Remove this field", () => { if (sbox) sbox.clear(); el.remove(); syncAdd(); }));
+      el.replaceChildren(grip, name, cell, tools);
     };
     build();
     // A field named after it was added: if the name makes it a password field, its box becomes a password box.
+    // ...and one named "Email" gets the alias button. A typed value carries over unless it becomes a password field.
     if (custom) name.addEventListener("change", () => {
-      if ((isSecretName(readName()) && !MULTILINE.has(readName())) === secretRow) return;
-      const had = !secretRow && val.value; f = { ...f, value: "" }; build();
-      if (had) toast("This is a password field now: type the password again.");
+      const nm = readName(), multi = MULTILINE.has(nm);
+      const nowSecret = isSecretName(nm) && !multi, nowAlias = !nowSecret && !multi && isEmailName(nm);
+      if (nowSecret === secretRow && nowAlias === aliasRow) return syncAdd();
+      const had = !secretRow && readValue();
+      f = { ...f, value: nowSecret || secretRow ? "" : readValue() }; build();
+      if (had && nowSecret) toast("This is a password field now: type the password again.");
+      syncAdd();
     });
     el.fieldName = readName;
-    el.read = () => ({ name: readName(), value: secretRow ? "" : val.value, secret: secretRow });
+    el.read = () => ({ name: readName(), value: secretRow ? "" : readValue(), secret: secretRow });
     el.secretSlot = () => (sbox && sbox.len ? sbox.slot : null);
+    // An unchanged saved password: which field of the saved item it was, so moving fields never mixes passwords up.
+    el.keptFrom = () => (secretRow && saved != null && it.id && !(sbox && sbox.len) ? saved : null);
     el.settled = () => (sbox ? sbox.settled() : Promise.resolve());
     return el;
   };
-  it.fields.forEach((f, i) => box.append(row(f, false, i)));
-  // Logins: a small + under Username adds an Email field right below it, when there isn't one yet.
-  const has = (n) => [...box.children].some((e) => e.fieldName && e.fieldName().toLowerCase() === n);
-  const addEmail = h("button", { type: "button", class: "small addEmail", title: "Add an email", "aria-label": "Add an email", text: "+",
-    onclick: () => { const r = row({ name: "Email", value: "", secret: false }); addEmail.after(r); syncEmail(); r.querySelector("input").focus(); } });
-  function syncEmail() {
-    addEmail.remove();
-    const user = [...box.children].find((e) => e.fieldName && e.fieldName().toLowerCase() === "username");
-    if (it.kind === "login" && user && !has("email")) user.after(addEmail);
+  /** An Email field's alias switch. On: the box holds only the part before the @, and the domain is shown after it,
+   * fixed, so the alias can be renamed but never pointed somewhere else. Off: the whole address is plain text. */
+  function aliasField(input, value) {
+    const suffix = h("span", { class: "aliasSuffix" });
+    const toggle = iconBtn("at", "", () => (on ? turnOff() : turnOn()), "small toggle");
+    const box = h("div", { class: "aliasCell" }, input, suffix);
+    // Shown under a freshly made alias until the form closes or the switch goes off: what to do with it.
+    const hint = h("div", { class: "aliasHint hidden", text: "New address for this site. Sign up with it: the site's first email switches it on and arrives in your inbox." });
+    const cell = h("div", { class: "aliasWrap" }, box, hint);
+    let on = false, domain = "";
+    const render = () => {
+      box.classList.toggle("on", on);
+      if (!on) hint.classList.add("hidden");
+      suffix.textContent = on ? `@${domain}` : "";
+      toggle.setAttribute("aria-pressed", String(on));
+      const t = on ? "Email alias: on (click to edit the whole address)" : "Email alias: off (click to make one)";
+      toggle.title = t; toggle.setAttribute("aria-label", t);
+      input.placeholder = on ? "alias name" : "Email";
+      cell.title = on ? `${input.value}@${domain}` : "";
+    };
+    const ownAlias = (v, d) => !!d && v.toLowerCase().endsWith(`@${d}`) && v.length > d.length + 1;
+    async function turnOn() {
+      if (!aliasDomain && !(aliasDomain = await aliasSetup())) return;
+      const cur = input.value.trim();
+      if (ownAlias(cur, aliasDomain)) {
+        input.value = cur.slice(0, -(aliasDomain.length + 1));
+      } else {
+        if (cur && !(await ask(`Replace "${cur}" with a new email alias?`, { title: "Email alias", yes: "Replace", no: "Cancel", kind: "info" }))) return;
+        try { input.value = (await invoke("make_alias", { hint: aliasHint() })).split("@")[0]; }
+        catch (e) { return toast(errText(e)); }
+        hint.classList.remove("hidden");
+      }
+      domain = aliasDomain; on = true; render(); input.focus();
+    }
+    function turnOff() { input.value = fullAddress(); on = false; render(); input.focus(); }
+    // While on, only what an address can hold before the @: lowercase letters, digits, dot, dash, underscore.
+    input.addEventListener("input", () => {
+      if (!on) return;
+      const clean = input.value.toLowerCase().replace(/[^a-z0-9._-]/g, "").replace(/\.{2,}/g, ".").slice(0, 64);
+      if (clean !== input.value) input.value = clean;
+      cell.title = `${input.value}@${domain}`;
+    });
+    input.addEventListener("blur", () => { if (on) input.value = input.value.replace(/^\.+|\.+$/g, ""); });
+    const fullAddress = () => { const local = input.value.trim().replace(/^\.+|\.+$/g, ""); return local ? `${local}@${domain}` : ""; };
+    if (ownAlias(value, aliasDomain)) { domain = aliasDomain; on = true; input.value = value.slice(0, -(aliasDomain.length + 1)); }
+    render();
+    return { cell, toggle, value: () => (on ? fullAddress() : input.value) };
   }
-  syncEmail();
+  // What an alias is named after: the item's web address if it has one, else its title.
+  const aliasHint = () => {
+    const w = [...box.children].find((e) => e.fieldName && /^(website|url|web address)$/i.test(e.fieldName()));
+    return (w && w.read().value.trim()) || title.value.trim();
+  };
+  // Under the fields: a button for each standard field of this kind that isn't there (so a removed one can come
+  // back; logins also offer Email), then "Other field" for one with its own name.
+  const addBar = h("div", { class: "addBar" });
+  const has = (n) => [...box.children].some((e) => e.fieldName && e.fieldName().toLowerCase() === n.toLowerCase());
+  const addRow = (r, focus) => { box.append(r); syncAdd(); r.querySelector(focus).focus(); };
+  function syncAdd() {
+    const standard = KINDS[it.kind].fields.map(([n]) => n);
+    if (it.kind === "login" && !standard.includes("Email")) standard.splice(1, 0, "Email");
+    addBar.replaceChildren(h("span", { class: "lbl", text: "Add:" }),
+      ...standard.filter((n) => !has(n)).map((n) => h("button", { type: "button", class: "small", text: n,
+        onclick: () => addRow(row({ name: n, value: "", secret: isSecretName(n) }), "input, textarea") })),
+      h("button", { type: "button", class: "small", text: "Other field", title: "A field with a name of your choice",
+        onclick: () => addRow(row({ name: "", value: "", secret: false }, true), ".nm") }));
+  }
+  it.fields.forEach((f, i) => box.append(row(f, false, i)));
+  syncAdd();
   $("detail").replaceChildren(
     backBtn(),
     h("div", { class: "edit" },
       h("h2", { text: (id ? "Edit " : "New ") + KINDS[it.kind].label.toLowerCase() }),
       h("div", { class: "titleRow" }, h("label", { for: "editTitle", text: "Title" }), title),
-      h("fieldset", {}, h("legend", { text: "Fields" }), box,
-        h("button", { type: "button", text: "Add a field", onclick: () => { const r = row({ name: "", value: "", secret: false }, true); box.append(r); r.querySelector(".nm").focus(); } })),
+      h("fieldset", {}, h("legend", { text: "Fields" }), box, addBar),
       h("div", { class: "actions" },
         h("button", { class: "default", text: "Save", onclick: async () => {
           it.title = title.value.trim() || "(untitled)";
           const rows = [...box.children].filter((e) => e.read);
           await Promise.all(rows.map((e) => e.settled()));
           // Password fields go empty; `secretSlots` says which password box holds each one's new value.
-          const fields = [], secretSlots = {};
+          const fields = [], secretSlots = {}, keptSecrets = {};
           for (const e of rows) {
-            const f = e.read(), slot = e.secretSlot();
-            if (!f.name && !f.value && !slot) continue;
+            const f = e.read(), slot = e.secretSlot(), kept = e.keptFrom();
+            if (!f.name && !f.value && !slot && kept == null) continue;
             if (slot) secretSlots[fields.length] = slot;
+            else if (kept != null) keptSecrets[fields.length] = kept;
             fields.push(f);
           }
           it.fields = fields;
-          const newId = await invoke("save_item", { item: it, secretSlots });
+          const newId = await invoke("save_item", { item: it, secretSlots, keptSecrets });
           await refresh(); openItem(newId); toast("Saved.");
         } }),
         h("button", { text: "Cancel", onclick: () => {
@@ -575,6 +663,109 @@ async function editItem(id, kindName) {
         } }))));
   showPane(); title.focus();
 }
+
+/** Lets a field row be dragged by its grip to a new place among the rows of `box` (mouse, pen or touch), or moved
+ * with Alt+Up / Alt+Down on the grip. `done` runs after each move. Only the order on screen changes until Save. */
+function draggableRow(el, grip, box, done) {
+  const rows = () => [...box.children].filter((r) => r.read);
+  grip.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    el.classList.add("dragging");
+    // Listened for on the document, not captured on the grip: moving the row in the page drops pointer capture.
+    const move = (ev) => {
+      if (ev.pointerId !== e.pointerId) return;
+      const others = rows().filter((r) => r !== el);
+      const before = others.find((r) => { const b = r.getBoundingClientRect(); return ev.clientY < b.top + b.height / 2; });
+      if (before) { if (el.nextElementSibling !== before) box.insertBefore(el, before); }
+      else if (box.lastElementChild !== el) box.append(el);
+    };
+    const end = (ev) => {
+      if (ev.pointerId !== e.pointerId) return;
+      document.removeEventListener("pointermove", move);
+      document.removeEventListener("pointerup", end);
+      document.removeEventListener("pointercancel", end);
+      el.classList.remove("dragging");
+      done();
+    };
+    document.addEventListener("pointermove", move);
+    document.addEventListener("pointerup", end);
+    document.addEventListener("pointercancel", end);
+  });
+  grip.addEventListener("keydown", (e) => {
+    if (!e.altKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
+    e.preventDefault();
+    const list = rows(), i = list.indexOf(el);
+    if (e.key === "ArrowUp" && i > 0) box.insertBefore(el, list[i - 1]);
+    else if (e.key === "ArrowDown" && i < list.length - 1) list[i + 1].after(el);
+    else return;
+    done(); grip.focus();
+  });
+}
+
+// ------------------------------------------------------------------ email aliases (offline: no account access, no network)
+/** How to use aliases once the domain is set: shown in the Email aliases dialog and after the domain is first saved. */
+function aliasHowTo(domain) {
+  const addy = /(^|\.)anonaddy\.(com|me)$/.test(domain);
+  return [
+    h("p", { text: `Your aliases end in @${domain}.` }),
+    h("ol", { class: "aliasHelp" },
+      h("li", { text: "Signing up somewhere? Make a login here first, add an Email field and switch on its @ button. lockDown fills in a new address just for that site." }),
+      h("li", { text: "Sign up on the site with that address. You can rename the part before the @ if you like; the part after it stays fixed." }),
+      h("li", { text: "The site's emails, starting with its confirmation email, arrive in your normal inbox. The first one switches the alias on." }),
+      h("li", { text: addy ? "If an address starts getting spam, search for it here to see which site leaked it, then switch it off on addy.io's Aliases page."
+        : "If an address starts getting spam, search for it here to see which site leaked it, then filter or block it in your email service." })),
+    addy ? h("p", { class: "note", text: "addy.io's free plan forwards about 140 emails a month and can't reply from an alias. Turn off newsletters on sites to save it." }) : null,
+  ];
+}
+
+/** "How to use your aliases" on its own, after the domain is first saved. Resolves when closed. */
+function aliasHowToModal(domain) {
+  return new Promise((resolve) => {
+    modal("How to use your aliases", ...aliasHowTo(domain),
+      h("div", { class: "buttons" }, h("button", { class: "default", text: "Got it", onclick: () => closeModal() })));
+    modal.onClose = () => resolve();
+  });
+}
+
+/** Sets the alias domain. Resolves to the domain saved, or null if cancelled or cleared. Before one is set it
+ * explains the one-time setup; after, how to use aliases (and the domain can still be changed). */
+async function aliasSetup() {
+  const current = await invoke("get_alias_domain");
+  return new Promise((resolve) => {
+    const inp = h("input", { type: "text", id: "aliasDomain", value: current, placeholder: "yourname.anonaddy.me", spellcheck: "false", autocomplete: "off" });
+    const e = h("p", { class: "err" });
+    let done = false;
+    const go = async () => {
+      try {
+        const d = await invoke("set_alias_domain", { domain: inp.value });
+        done = true; closeModal();
+        if (d && d !== current) { if (!current) await aliasHowToModal(d); else toast(`New aliases will end in @${d}.`); }
+        else if (!d && current) toast("Alias domain cleared.");
+        resolve(d || null);
+      } catch (err) { e.textContent = errText(err); }
+    };
+    const intro = current ? aliasHowTo(current) : [
+      h("p", { text: "Give each site its own email address, so your real one stays private and you can see who leaks it. " +
+        "An alias service forwards the mail to your inbox. lockDown only writes the addresses: it never contacts the service and needs no API key." }),
+      h("p", { text: "Set up once, free:" }),
+      h("ol", { class: "aliasHelp" },
+        h("li", { text: "Make a free account at addy.io. Add your real inbox there (a Tuta address works) and confirm it." }),
+        h("li", { text: "On addy.io's Usernames page, check that Catch-All is on for your username." }),
+        h("li", { text: "Below, enter your username followed by .anonaddy.me. If your username is alex, enter alex.anonaddy.me." })),
+      h("p", { class: "note", text: "Not an alias like abc123@anonaddy.me: those are made one at a time on addy.io's website and can't be used here." }),
+    ];
+    modal("Email aliases", ...intro,
+      h("form", { class: "stack", onsubmit: (ev) => { ev.preventDefault(); go(); } },
+        h("label", { for: "aliasDomain", text: current ? "Alias domain (change it here)" : "Your alias domain" }), inp, e,
+        h("div", { class: "buttons" },
+          h("button", { class: "default", type: "submit", text: "Save" }),
+          h("button", { type: "button", text: current ? "Close" : "Cancel", onclick: () => closeModal() }))));
+    modal.onClose = () => { if (!done) { done = true; resolve(current || null); } };
+    inp.focus();
+  });
+}
+$("tpAliases").addEventListener("click", (e) => { e.preventDefault(); aliasSetup(); });
 
 /** The password generator: made in Rust into its own slot, previewed as a picture, then moved into `target`. */
 function genInto(target, onUse) {
@@ -687,8 +878,9 @@ function showShots() {
     : "lockDown is hidden from screenshots, screen recording and screen sharing (they see a black window).";
 }
 invoke("get_settings").then((s) => { allowShots = s.allowScreenshots; showShots(); });
-// Android always blocks screenshots of lockDown (FLAG_SECURE), so there's nothing to switch on a phone.
-invoke("status").then((s) => $("tpShots").classList.toggle("hidden", s.mobile));
+// Android always blocks screenshots of lockDown (FLAG_SECURE), so there's nothing to switch on a phone; Linux has
+// no way to hide a window from capture, so there's nothing to switch there either.
+invoke("status").then((s) => $("tpShots").classList.toggle("hidden", s.mobile || !s.captureGuard));
 $("tpShots").addEventListener("click", async (e) => {
   e.preventDefault();
   const allow = !allowShots;

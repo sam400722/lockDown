@@ -1,8 +1,9 @@
 [package]
 name = "lockdown"
-version = "0.3.0"
+version = "0.4.0"
 description = "Post-quantum password, notes and identity vault"
 edition = "2021"
+license = "MIT"
 
 [lib]
 name = "lockdown_lib"
@@ -32,6 +33,12 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graph
 sha2 = "0.11"
 # Draws a shown password with the device's own monospace font (Windows uses GDI).
 fontdue = "0.9.5"
+
+# Linux: process hardening (harden.rs, prctl) and a clipboard copy marked secret, so clipboard managers that honour
+# KDE's password-manager hint (Klipper, CopyQ and others) keep it out of their history. Both already in the build.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+arboard = { version = "3.7", default-features = false }
 
 [target.'cfg(windows)'.dev-dependencies]
 # So the font drawing used on other platforms is tested here too.

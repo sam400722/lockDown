@@ -1,9 +1,9 @@
 # lockDown
 
-A password, notes and identity vault for Windows and Android, and a test bed for research into stronger
+A password, notes and identity vault for Windows, Linux and Android, and a test bed for research into stronger
 vault security. **Experimental: not audited, don't trust it with anything you can't afford to lose yet.**
 
-## What works today (v0.3, desktop)
+## What works today (v0.4, desktop)
 
 - **Paranoid, always on** ([PARANOID.md](PARANOID.md)): master password **and a key file**. The password goes
   through **Argon2id** (1 GiB) and **scrypt** (512 MiB), both mixed with the key file; every key is derived twice,
@@ -44,7 +44,22 @@ the v0.1 and v0.2 upgrades, sealed secrets in memory), `cargo test --release -p 
 rollback records, password boxes, drawing a password) and `python tests/e2e_desktop.py` (drives the real window
 and ends with the memory scan).
 
-**Android (v0.3, built, not yet tried on a phone):** the same app and vault format as the desktop. The key file is
+**Linux (new in v0.4):** the same app and vault format, built on WebKitGTK; `./run.sh` to start it, `./run.sh build`
+for .deb/.rpm/AppImage packages, `./run.sh test` for the tests (the end-to-end test is Windows-only). What differs
+from Windows:
+
+- *Process hardening* is `prctl(PR_SET_DUMPABLE, 0)`: other programs running as you can't ptrace lockDown or read
+  `/proc/<pid>/mem`, and no core dump is written. Root can still get in.
+- *Secrets in memory* are sealed under a per-process key (not an OS-held one, as on Windows); that key's page is
+  locked in RAM, left out of core dumps and wiped on fork.
+- *Copying* is marked with KDE's password-manager hint, so Klipper, CopyQ and other managers that honour it keep it
+  out of their history; cleared after 30 s as on Windows.
+- *Shown passwords* are drawn in Rust with the system's monospace font (DejaVu, Liberation, Noto, or fontconfig's).
+- *The key file* is looked for on drives mounted under `/run/media/<you>`, `/media` and `/mnt`.
+- *The second rollback record* goes in `~/.local/state/com.sam.lockdown` (the vault is in `~/.local/share/`).
+- *No screenshot blocking:* X11 lets any program read the screen, so the switch is hidden.
+
+ the same app and vault format as the desktop. The key file is
 picked once with the system file picker (or saved through the save sheet when the vault is made on the phone),
 then kept in app storage encrypted under a non-exportable Android Keystore key (StrongBox if the phone has one),
 so unlocking on the phone needs only the password. Passwords are copied marked sensitive (hidden in Android 13+'s
@@ -103,3 +118,42 @@ Needs Rust (stable, MSVC), the Tauri CLI 2, and for Android: JDK 21, Android SDK
 cargo tauri build                                   # Windows installer (from app/src-tauri)
 cargo tauri android build --apk --target aarch64    # signed APK; needs gen/android/keystore.properties (git-ignored)
 ```
+
+## Email aliases
+
+Give each site its own address so your real email stays private, like Proton Pass's aliases, but **free, with no
+API key, and without lockDown going online**. The **@** switch next to an Email field (a login gets one with
+**Add: Email** under its fields) fills in a new address such as `github.k7x2m9@yourname.anonaddy.com`: the site's
+name, so you can see who used or sold it, and six random characters, so it can't be guessed. While the switch is on,
+only the part before the @ can be edited (any name works there); the domain is fixed so the alias can't break.
+Switch it off to edit the whole address. The alias service creates the alias when
+the site's first email arrives (the confirmation email included) and forwards it to your real inbox.
+
+One-time setup (Tools pane > **Email aliases**):
+
+1. Make a free account at [addy.io](https://addy.io) (open source) and pick a username.
+2. Set your real inbox as the forwarding address; a free [Tuta](https://tuta.com) address works.
+3. Check that aliases can be created on the fly (catch-all) for your username domain.
+4. Enter that domain, such as `yourname.anonaddy.com`, in lockDown.
+
+Any domain where every address reaches you also works (your own domain with catch-all at SimpleLogin, Tuta or
+addy.io, usually a paid plan). The domain is kept inside the encrypted vault and travels with exports. To switch an
+alias off, use addy.io's website. addy.io's free plan forwards about 10 MB of mail a month (roughly 140 emails)
+and can't reply from an alias; replying, more mail and your own domain start at its $1/month plan.
+
+
+
+[`.github/workflows/audit.yml`](.github/workflows/audit.yml) checks every dependency in `Cargo.lock` against the
+[RustSec advisory database](https://rustsec.org) on every push and once a day, and opens an issue when the daily run
+finds something. It fails on vulnerabilities and yanked versions. Locally: `cargo install cargo-audit --locked`, then
+`cargo audit`. Warnings known and accepted for now (none is a vulnerability):
+
+- `glib` 0.18 (unsound iterator lockDown doesn't use) and `proc-macro-error` (unmaintained, compile time only):
+  Tauri's GTK bindings on Linux; fixed when Tauri moves to newer gtk-rs.
+- `ttf-parser` (unmaintained): through `fontdue`, which draws shown passwords from the system's own font files.
+- `chrono` (unmaintained): listed in `Cargo.lock` by `serde_with`, but not compiled into lockDown.
+
+
+
+[MIT](LICENSE): use, change and share it freely, including in other projects, as long as the copyright notice comes
+along. It comes with no warranty. XP.css, in `app/ui/vendor/`, keeps its own MIT license.

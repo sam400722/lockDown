@@ -2233,10 +2233,12 @@ dependencies = [
 
 [[package]]
 name = "lockdown"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
+ "arboard",
  "base64 0.23.1",
  "fontdue",
+ "libc",
  "lockdown-core",
  "serde",
  "serde_json",
@@ -2253,7 +2255,7 @@ dependencies = [
 
 [[package]]
 name = "lockdown-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes-gcm-siv",
  "argon2",
@@ -2264,6 +2266,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hkdf",
  "hmac",
+ "libc",
  "scrypt",
  "serde",
  "serde_json",
@@ -2894,9 +2897,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"

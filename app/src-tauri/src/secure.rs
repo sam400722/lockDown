@@ -227,11 +227,21 @@ pub fn render(text: &str, px: i32) -> Result<Bitmap, String> {
         "/system/fonts/CutiveMono.ttf",
         "/system/fonts/Roboto-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", // Linux
-        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+        "/usr/share/fonts/TTF/DejaVuSansMono.ttf", // Arch
+        "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf", // Fedora
+        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+        "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
         "/System/Library/Fonts/Menlo.ttc", // macOS
     ];
+    let load = |p: &str| std::fs::read(p).ok().and_then(|b| fontdue::Font::from_bytes(b, fontdue::FontSettings::default()).ok());
     let font = FONT.get_or_init(|| {
-        FONTS.iter().find_map(|p| std::fs::read(p).ok().and_then(|b| fontdue::Font::from_bytes(b, fontdue::FontSettings::default()).ok()))
+        FONTS.iter().find_map(|p| load(p)).or_else(|| {
+            // Linux without any of those: ask fontconfig for the desktop's monospace font.
+            let out = std::process::Command::new("fc-match").args(["-f", "%{file}", "monospace"]).output().ok()?;
+            load(String::from_utf8(out.stdout).ok()?.trim())
+        })
     });
     let font = font.as_ref().ok_or("no font to draw the password with; copy it instead")?;
     Ok(draw(font, text, px))
@@ -389,6 +399,71 @@ mod clip {
     }
 }
 
+/// Linux (X11, and Wayland through XWayland): arboard directly, so the copy can carry KDE's password-manager hint
+/// (`x-kde-passwordManagerHint: secret`), which Klipper, CopyQ and other clipboard managers honour by not keeping
+/// it in their history. On X11 the text is served by our process while it owns the clipboard, so one clipboard
+/// handle is kept for the whole run; arboard also won't hand text marked this way to a clipboard manager on exit.
+#[cfg(target_os = "linux")]
+mod linux_clip {
+    use std::sync::Mutex;
+    use zeroize::Zeroizing;
+
+    use sha2::Digest as _;
+
+    struct State {
+        clip: Option<arboard::Clipboard>,
+        /// What we last copied, as a hash and a counter: cleared only if the clipboard still holds it.
+        last: Option<(u64, [u8; 32])>,
+        next: u64,
+    }
+
+    static STATE: Mutex<State> = Mutex::new(State { clip: None, last: None, next: 0 });
+
+    fn with<T>(f: impl FnOnce(&mut arboard::Clipboard, &mut State) -> Result<T, String>) -> Result<T, String> {
+        let mut st = STATE.lock().map_err(|e| e.to_string())?;
+        let mut clip = match st.clip.take() {
+            Some(c) => c,
+            None => arboard::Clipboard::new().map_err(|e| format!("no clipboard: {e}"))?,
+        };
+        let out = f(&mut clip, &mut st);
+        st.clip = Some(clip);
+        out
+    }
+
+    fn hash(text: &str) -> [u8; 32] {
+        sha2::Sha256::digest(text.as_bytes()).into()
+    }
+
+    /// Copies text marked secret. Returns an id for [`clear_if_unchanged`].
+    pub fn copy(text: &str) -> Result<u64, String> {
+        use arboard::SetExtLinux as _;
+        with(|c, st| {
+            c.set().exclude_from_history().text(text.to_string()).map_err(|e| format!("couldn't copy to the clipboard: {e}"))?;
+            st.next += 1;
+            st.last = Some((st.next, hash(text)));
+            Ok(st.next)
+        })
+    }
+
+    /// Empties the clipboard if it still holds what copy `id` put there.
+    pub fn clear_if_unchanged(id: u64) {
+        let _ = with(|c, st| {
+            let Some((last, h)) = st.last else { return Ok(()) };
+            let still = c.get_text().map(|t| hash(&Zeroizing::new(t)) == h).unwrap_or(false);
+            if last == id && still {
+                let _ = c.clear();
+                st.last = None;
+            }
+            Ok(())
+        });
+    }
+
+    /// The clipboard's text, for pasting into a password box. Wiped when dropped.
+    pub fn read() -> Result<Zeroizing<String>, String> {
+        with(|c, _| Ok(Zeroizing::new(c.get_text().unwrap_or_default())))
+    }
+}
+
 /// Copies a secret and clears it again after `secs` seconds if it's still there.
 pub fn copy_secret(app: &tauri::AppHandle, text: &str, secs: u64) -> Result<(), String> {
     #[cfg(windows)]
@@ -405,7 +480,17 @@ pub fn copy_secret(app: &tauri::AppHandle, text: &str, secs: u64) -> Result<(), 
     {
         crate::phone::copy_secret(app, text, secs)
     }
-    #[cfg(all(not(windows), not(target_os = "android")))]
+    #[cfg(target_os = "linux")]
+    {
+        let _ = app;
+        let id = linux_clip::copy(text)?;
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            linux_clip::clear_if_unchanged(id);
+        });
+        Ok(())
+    }
+    #[cfg(not(any(windows, target_os = "android", target_os = "linux")))]
     {
         use sha2::Digest as _;
         use tauri_plugin_clipboard_manager::ClipboardExt;
@@ -430,7 +515,12 @@ pub fn paste_text(app: &tauri::AppHandle) -> Result<Zeroizing<String>, String> {
         let _ = app;
         clip::read()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let _ = app;
+        linux_clip::read()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         use tauri_plugin_clipboard_manager::ClipboardExt;
         Ok(Zeroizing::new(app.clipboard().read_text().unwrap_or_default()))

@@ -8,9 +8,11 @@
 //!   system (the kernel's security driver), not in our memory, so a crash dump, the pagefile, a hibernation file or
 //!   a tool that reads our memory sees only ciphertext. Someone who can run code *inside* our process can still ask
 //!   Windows to decrypt; nothing in user mode stops that.
-//! * **Elsewhere (Android, for now):** XChaCha20-Poly1305 under a random key made once per process. That key is in
+//! * **Elsewhere (Linux, Android):** XChaCha20-Poly1305 under a random key made once per process. That key is in
 //!   our own memory, so this only keeps plaintext out of casual dumps and swapped pages; a memory reader who finds
-//!   the key gets everything. Android's Keystore is the planned replacement.
+//!   the key gets everything. Android's Keystore is the planned replacement. On Linux the key sits on a page of
+//!   its own that is locked in RAM (never swapped), left out of core dumps and wiped in a forked child; other
+//!   programs are kept from reading our memory at all by the app's process hardening (`PR_SET_DUMPABLE`).
 
 use std::fmt;
 
@@ -127,24 +129,52 @@ mod imp {
     use chacha20poly1305::{XChaCha20Poly1305, XNonce};
     use zeroize::Zeroizing;
 
-    use crate::crypto::{random_bytes, random_key, Key};
+    use crate::crypto::{random_bytes, random_key};
+    #[cfg(not(target_os = "linux"))]
+    use crate::crypto::Key;
 
-    fn key() -> &'static Key {
+    #[cfg(not(target_os = "linux"))]
+    fn key() -> &'static [u8] {
         static KEY: OnceLock<Key> = OnceLock::new();
-        KEY.get_or_init(random_key)
+        KEY.get_or_init(random_key).as_ref()
+    }
+
+    /// Linux: the key on a page of its own, locked in RAM (not swapped), excluded from core dumps and zeroed in a
+    /// forked child. Kept for the whole run. If the page can't be had, falls back to an ordinary allocation.
+    #[cfg(target_os = "linux")]
+    fn key() -> &'static [u8] {
+        static KEY: OnceLock<&'static [u8]> = OnceLock::new();
+        KEY.get_or_init(|| {
+            // SAFETY: a fresh private anonymous mapping of one page; only used through the slice made below.
+            unsafe {
+                let page = libc::sysconf(libc::_SC_PAGESIZE).max(4096) as usize;
+                let p = libc::mmap(std::ptr::null_mut(), page, libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
+                if p == libc::MAP_FAILED {
+                    return &Box::leak(Box::new(random_key()))[..];
+                }
+                // Best effort: an old kernel may lack WIPEONFORK, a tight RLIMIT_MEMLOCK may refuse mlock.
+                libc::madvise(p, page, libc::MADV_DONTDUMP);
+                libc::madvise(p, page, libc::MADV_WIPEONFORK);
+                libc::mlock(p, page);
+                let k = std::slice::from_raw_parts_mut(p.cast::<u8>(), 32);
+                random_bytes(k);
+                k
+            }
+        })
     }
 
     pub fn protect(plain: &[u8]) -> Vec<u8> {
         let mut nonce = [0u8; 24];
         random_bytes(&mut nonce);
-        let c = XChaCha20Poly1305::new_from_slice(key().as_ref()).expect("32-byte key");
+        let c = XChaCha20Poly1305::new_from_slice(key()).expect("32-byte key");
         let mut out = nonce.to_vec();
         out.extend(c.encrypt(&XNonce::try_from(&nonce[..]).expect("24 bytes"), plain).expect("encrypt"));
         out
     }
 
     pub fn unprotect(buf: &[u8]) -> Zeroizing<Vec<u8>> {
-        let c = XChaCha20Poly1305::new_from_slice(key().as_ref()).expect("32-byte key");
+        let c = XChaCha20Poly1305::new_from_slice(key()).expect("32-byte key");
         Zeroizing::new(c.decrypt(&XNonce::try_from(&buf[..24]).expect("24 bytes"), &buf[24..]).expect("our own ciphertext"))
     }
 }

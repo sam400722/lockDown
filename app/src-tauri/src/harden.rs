@@ -10,7 +10,15 @@
 //! 3. **No screenshots** ([`exclude_from_capture`]): the window shows as black to screenshots, screen recording
 //!    and screen sharing (Windows 10 2004 and later), which matters because a shown password is pixels.
 //!
-//! Other platforms: none of these yet (Android has its own sandbox and FLAG_SECURE, for when that app comes).
+//! **Linux:** 1 is `prctl(PR_SET_DUMPABLE, 0)`. Other programs running as the same user can then no longer attach a
+//! debugger (ptrace), read or write `/proc/<pid>/mem`, use `process_vm_readv`, or read `/proc/<pid>/environ`, `maps`
+//! and the like, and no core dump is written if lockDown crashes. Root (CAP_SYS_PTRACE) still gets in. It covers
+//! lockDown's own process; the WebKitGTK helper processes that draw the page are separate, but passwords never
+//! reach the page (secure.rs). 2 has nothing to do: Linux doesn't load libraries from the current folder. 3 has no
+//! equivalent: X11 lets any program read the screen, and on Wayland screen capture already goes through a portal
+//! that asks the user, so the toggle is hidden on Linux ([`can_exclude_from_capture`]).
+//!
+//! Elsewhere: none of these (Android has its own sandbox and FLAG_SECURE).
 
 /// Turns on 1. Called once at start-up.
 pub fn protect_process() -> Result<(), String> {
@@ -20,6 +28,11 @@ pub fn protect_process() -> Result<(), String> {
 /// Turns on 2. Called first thing at start-up, before anything loads a DLL by name.
 pub fn safe_dll_search() {
     imp::safe_dll_search()
+}
+
+/// Whether this platform can do 3 (the page hides the switch where it can't).
+pub fn can_exclude_from_capture() -> bool {
+    cfg!(windows)
 }
 
 /// Turns 3 on or off for a window.
@@ -122,7 +135,22 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod imp {
+    pub fn protect_process() -> Result<(), String> {
+        // SAFETY: prctl with PR_SET_DUMPABLE takes one integer argument and touches no memory of ours.
+        if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong, 0, 0, 0) } != 0 {
+            return Err(format!("prctl(PR_SET_DUMPABLE): {}", std::io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+    pub fn safe_dll_search() {}
+    pub fn exclude_from_capture(_: &tauri::WebviewWindow, _: bool) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod imp {
     pub fn protect_process() -> Result<(), String> {
         Ok(())
@@ -171,5 +199,31 @@ mod tests {
             assert!(!can_open(r), "another program could still {name}");
         }
         assert!(can_open(super::imp::USER_RIGHTS), "seeing it run, waiting for it and ending it still work");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    /// Can another program running as this user read something ptrace-protected about this process? `environ` is
+    /// checked with PTRACE_MODE_READ, which Yama (ptrace_scope) leaves alone, so before hardening it is readable.
+    fn other_program_can_read_environ() -> bool {
+        let path = format!("/proc/{}/environ", std::process::id());
+        std::process::Command::new("cat")
+            .arg(path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    /// Hardens the test process itself (it stays hardened for the rest of the run, which harms nothing), then checks
+    /// that another program running as this user is shut out. Run as root, the read would succeed: that's the limit.
+    #[test]
+    fn other_programs_cant_read_the_process() {
+        assert!(other_program_can_read_environ(), "before hardening, reading is allowed (else this test proves nothing)");
+        super::protect_process().unwrap();
+        assert_eq!(unsafe { libc::prctl(libc::PR_GET_DUMPABLE) }, 0);
+        assert!(!other_program_can_read_environ(), "another program could still read the process");
     }
 }

@@ -41,6 +41,7 @@ const ICONS = {
   plus: `<svg viewBox="0 0 32 32"><circle cx="16" cy="16" r="13" fill="#43a632" stroke="#25701a" stroke-width="2"/><path d="M16 9v14M9 16h14" stroke="#fff" stroke-width="3.6" stroke-linecap="round"/></svg>`,
   search: `<svg viewBox="0 0 32 32"><circle cx="13" cy="13" r="8.5" fill="#dff0ff" stroke="#3a4a63" stroke-width="3"/><path d="M19.5 19.5l8.5 8.5" stroke="#8a5a2b" stroke-width="5" stroke-linecap="round"/></svg>`,
   tools: `<svg viewBox="0 0 32 32"><circle cx="16" cy="16" r="8" fill="none" stroke="#5c6878" stroke-width="6" stroke-dasharray="4.2 2.1"/><circle cx="16" cy="16" r="6.5" fill="#c9d3e0" stroke="#3a4a63" stroke-width="2"/><circle cx="16" cy="16" r="2.6" fill="#fff" stroke="#3a4a63" stroke-width="1.6"/></svg>`,
+  at: `<svg viewBox="0 0 32 32"><circle cx="16" cy="16" r="5" fill="#dff0ff" stroke="#3a4a63" stroke-width="2.6"/><path d="M21 11v7.5a3 3 0 0 0 6 0V16a11 11 0 1 0-4.5 8.9" fill="none" stroke="#3a4a63" stroke-width="2.6" stroke-linecap="round"/></svg>`,
   remove: `<svg viewBox="0 0 32 32"><path d="M8 8l16 16M24 8L8 24" stroke="#c0301c" stroke-width="4.2" stroke-linecap="round"/></svg>`,
   back: `<svg viewBox="0 0 32 32"><circle cx="16" cy="16" r="13" fill="#43a632" stroke="#25701a" stroke-width="2"/><path d="M23 16H10M15.5 10L9.5 16l6 6" fill="none" stroke="#fff" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
 };

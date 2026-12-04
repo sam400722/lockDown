@@ -253,7 +253,7 @@ fn an_old_copy_of_the_vault_is_caught() {
 
 fn v1_data() -> VaultData {
     let (v, _) = sample();
-    VaultData { items: v.plain_data().items.clone(), vault_id: String::new(), generation: 7 }
+    VaultData { items: v.plain_data().items.clone(), vault_id: String::new(), generation: 7, alias_domain: String::new() }
 }
 
 #[test]
@@ -413,6 +413,98 @@ fn exports_get_their_own_id_and_keys() {
 fn write_v1_fixture() {
     let path = std::env::var("LOCKDOWN_V1_FIXTURE").expect("set LOCKDOWN_V1_FIXTURE");
     let pw = std::env::var("LOCKDOWN_V1_PASSWORD").expect("set LOCKDOWN_V1_PASSWORD");
-    let data = VaultData { items: vec![login("Old Bank", "old-secret-pw")], vault_id: String::new(), generation: 3 };
+    let data = VaultData { items: vec![login("Old Bank", "old-secret-pw")], vault_id: String::new(), generation: 3, alias_domain: String::new() };
     std::fs::write(path, legacy::write_v1(&data, pw.as_bytes(), KdfParams::TEST)).unwrap();
+}
+
+// ---------------------------------------------------------------------------------------------- email aliases
+
+#[test]
+fn alias_domains_are_checked_and_tidied() {
+    for (input, want) in [
+        ("yourname.anonaddy.com", "yourname.anonaddy.com"),
+        ("  @YourName.AnonAddy.com. ", "yourname.anonaddy.com"),
+        ("my-domain.co.uk", "my-domain.co.uk"),
+        // A pasted alias on your own domain: its domain is used.
+        ("github.k7x2m9@YourName.anonaddy.me", "yourname.anonaddy.me"),
+    ] {
+        assert_eq!(normalize_alias_domain(input).as_deref(), Ok(want), "{input:?}");
+    }
+    for bad in ["", "localhost", "no spaces.com", "-bad.com", "bad-.com", "a..com", "x.123", "émail.fr", "a.b/c", "a@b@", "@"] {
+        assert_eq!(normalize_alias_domain(bad), Err(AliasError::BadDomain), "{bad:?}");
+    }
+    assert_eq!(normalize_alias_domain(&format!("{}.com", "a".repeat(64))), Err(AliasError::BadDomain));
+    // A service's shared domain, typed or as part of an alias made on its website, is explained, not just refused.
+    for shared in ["anonaddy.me", "h6m1rtes@anonaddy.me", " AnonAddy.com ", "x.y@passmail.net", "duck.com"] {
+        assert!(matches!(normalize_alias_domain(shared), Err(AliasError::SharedDomain(_))), "{shared:?}");
+    }
+    assert_eq!(
+        normalize_alias_domain("h6m1rtes@anonaddy.me").unwrap_err().to_string(),
+        "the domain anonaddy.me is shared by everyone on the service, so new aliases can't be made on it. Use your own username \
+         domain instead, like yourname.anonaddy.me (on addy.io it's on the Usernames page)"
+    );
+}
+
+#[test]
+fn alias_site_names_come_from_the_address_or_title() {
+    for (hint, want) in [
+        ("https://www.github.com/login", "github"),
+        ("github.com", "github"),
+        ("accounts.google.co.uk", "google"),
+        ("http://user@shop.example.com:8080/cart?x=1", "example"),
+        ("My Bank", "mybank"),
+        ("Café Ünïcode", "cafncode"),
+        ("", ""),
+        ("!!!", ""),
+        ("a-very-long-site-name-that-goes-on.com", "averylongsitenam"),
+    ] {
+        assert_eq!(alias_site_name(hint), want, "{hint:?}");
+    }
+}
+
+#[test]
+fn aliases_are_random_well_formed_and_need_a_domain() {
+    assert_eq!(generate_alias("github.com", ""), Err(AliasError::NoDomain));
+    assert_eq!(generate_alias("github.com", "not a domain"), Err(AliasError::BadDomain));
+
+    let a = generate_alias("https://github.com", "Me.AnonAddy.com").unwrap();
+    let (local, domain) = a.split_once('@').unwrap();
+    assert_eq!(domain, "me.anonaddy.com");
+    let (site, rand) = local.split_once('.').unwrap();
+    assert_eq!(site, "github");
+    assert_eq!(rand.len(), 6);
+    assert!(rand.bytes().all(|b| b"abcdefghijkmnpqrstuvwxyz23456789".contains(&b)), "{rand}");
+
+    let b = generate_alias("", "me.anonaddy.com").unwrap();
+    let local = b.split_once('@').unwrap().0;
+    assert_eq!(local.len(), 10);
+    assert!(!local.contains('.'));
+
+    let many: std::collections::HashSet<String> = (0..200).map(|_| generate_alias("x.com", "me.anonaddy.com").unwrap()).collect();
+    assert_eq!(many.len(), 200, "aliases repeat");
+}
+
+#[test]
+fn the_alias_domain_is_saved_encrypted_and_carried_by_exports() {
+    let (mut v, _) = sample();
+    assert_eq!(v.alias_domain(), "");
+    assert_eq!(v.set_alias_domain("bad domain"), Err(AliasError::BadDomain));
+    assert_eq!(v.set_alias_domain(" @Me.AnonAddy.com ").as_deref(), Ok("me.anonaddy.com"));
+    let bytes = v.to_bytes();
+    assert!(!bytes.windows(7).any(|w| w == b"anonadd"), "the alias domain is visible in the file");
+    assert_eq!(open(&bytes, PW).unwrap().alias_domain(), "me.anonaddy.com");
+
+    // An export brings it to a device that has none, and never overwrites one that does.
+    let file = v.export(b"transfer pw").unwrap();
+    let mut fresh = Vault::create(b"another device", &KF, T).unwrap();
+    fresh.import(&file, b"transfer pw").unwrap();
+    assert_eq!(fresh.alias_domain(), "me.anonaddy.com");
+    let mut other = Vault::create(b"third device", &KF, T).unwrap();
+    other.set_alias_domain("mine.example.org").unwrap();
+    other.import(&file, b"transfer pw").unwrap();
+    assert_eq!(other.alias_domain(), "mine.example.org");
+
+    // Clearing it works, and a vault without one is written without the field.
+    assert_eq!(v.set_alias_domain("  ").as_deref(), Ok(""));
+    assert_eq!(open(&v.to_bytes(), PW).unwrap().alias_domain(), "");
 }

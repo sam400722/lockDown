@@ -159,7 +159,14 @@ button.small { min-width: 0; min-height: 0; width: 26px; height: 24px; padding: 
 .edit fieldset { margin: 0 0 12px; padding: 8px 12px 12px; }
 .edit .titleRow { display: grid; gap: 4px; margin-bottom: 12px; }
 .edit .titleRow input { height: 24px; font-size: 13px; }
-.efield { display: grid; grid-template-columns: 136px 1fr auto; gap: 8px; align-items: start; padding: 4px 0; }
+.efield { display: grid; grid-template-columns: 12px 136px 1fr auto; gap: 8px; align-items: start; padding: 4px 0; }
+/* The drag handle: two columns of dots, like a grip. */
+.efield .grip { width: 12px; height: 22px; cursor: grab; touch-action: none; border-radius: 2px;
+  background: radial-gradient(circle, #8a93a3 1.2px, transparent 1.6px) 0 3px / 6px 5px repeat; }
+.efield .grip:hover { background-color: #e3e8f1; }
+.efield .grip:focus-visible { outline: 1px dotted #000; }
+.efield.dragging { opacity: .7; background: #eef3fb; outline: 1px dashed #7f9db9; }
+.efield.dragging .grip { cursor: grabbing; }
 .efield .nm { height: 22px; color: var(--muted); }
 .efield input:not(.nm), .efield textarea { width: 100%; font-size: 13px; }
 .efield input:not(.nm) { height: 22px; }
@@ -171,13 +178,31 @@ button.small { min-width: 0; min-height: 0; width: 26px; height: 24px; padding: 
 .secretImg { display: block; }
 .genOut .secretImg { margin: 0 auto; }
 .efield .nm.label { line-height: 22px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.edit .addEmail { display: block; margin: 0 0 4px 144px; min-width: 22px; width: 22px; height: 20px; padding: 0; line-height: 18px; }
+/* Under the fields: Add: [Username] [Email] ... [Other field] */
+.edit .addBar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-top: 8px; }
+.edit .addBar .lbl { color: var(--muted); margin-right: 2px; }
+.edit .addBar button.small { width: auto; height: 24px; padding: 0 10px; white-space: nowrap; }
+/* An Email field's alias switch: pressed in and blue while on; the fixed @domain sits after the editable name. */
+.efield button.toggle[aria-pressed="true"] { background: linear-gradient(#b9d1f5, #dce8fb); border-color: #2f5fb3;
+  box-shadow: inset 1px 1px 3px rgba(0, 0, 0, .35); }
+.efield .aliasWrap { min-width: 0; }
+.efield .aliasHint { margin-top: 3px; font-size: 11px; line-height: 1.35; color: #2b3f63; }
+.efield .aliasCell { display: flex; align-items: center; min-width: 0; }
+.efield .aliasCell input { flex: 1; min-width: 7ch; }
+.efield .aliasCell.on input { border-color: #2f5fb3; background: #f4f8ff; }
+.efield .aliasSuffix { height: 22px; line-height: 20px; padding: 0 6px; font-size: 13px; white-space: nowrap; color: #2b3f63;
+  background: #dce8fb; border: 1px solid #2f5fb3; border-left: 0; box-sizing: border-box; overflow: hidden; text-overflow: ellipsis;
+  max-width: calc(100% - 7ch); }
+.efield .aliasCell:not(.on) .aliasSuffix { display: none; }
 
 /* ------------------------------------------------------------------ dialogs and balloons */
 .modalBack { position: fixed; inset: 0; display: grid; place-items: center; padding: 16px; z-index: 10; background: rgba(0, 0, 0, .12); }
 .dialog { width: min(420px, 100%); max-height: 90vh; display: flex; flex-direction: column; box-shadow: 4px 4px 12px rgba(0, 0, 0, .35); }
 .dialog .window-body { overflow-y: auto; margin: 8px; padding: 4px 8px 8px; }
 .dialog p { margin: 0 0 12px; line-height: 1.45; }
+.dialog .aliasHelp { margin: 0 0 12px; padding-left: 20px; line-height: 1.45; }
+.dialog .aliasHelp li { margin-bottom: 2px; }
+.dialog p.note { color: var(--muted); font-size: 11px; }
 .dialog .stack { display: grid; gap: 8px; }
 .dialog .stack input[type=password], .dialog .stack input[type=text] { width: 100%; height: 24px; }
 .dialog .menu { display: grid; gap: 4px; margin-bottom: 8px; }
@@ -218,9 +243,9 @@ button.small { min-width: 0; min-height: 0; width: 26px; height: 24px; padding: 
   .wDivider { display: none; }
   .wRight { padding: 0 16px; }
   .wordmark { font-size: 36px; }
-  .efield { grid-template-columns: 1fr auto; }
-  .efield .nm { grid-column: 1 / -1; }
-  .edit .addEmail { margin-left: 0; }
+  .efield { grid-template-columns: 12px 1fr auto; }
+  .efield .grip { grid-row: span 2; height: 100%; min-height: 44px; }
+  .efield .nm { grid-column: 2 / -1; }
   .toolbar button.tb { padding: 0 4px; }
   .wBottom { padding: 0 16px; }
 }
