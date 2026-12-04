@@ -26,8 +26,9 @@ on `main` yet. Every commit after it builds on it.
 
 **Linux: pasting into lockDown after its clipboard was cleared crashed the app (segfault).** `arboard`'s `clear()`
 left an X11 selection with no data behind it, and WebKitGTK crashed reading it. I reproduced it with the new
-clear-on-lock. The 30-second clear on `main` calls the same function, so `main` very likely has it too (copy, wait
-30 s, paste into lockDown's search box), but I didn't reproduce that separately. #4 fixes both.
+clear-on-lock, then built `main` on its own and confirmed it there too: copy a field, wait for the 30-second
+clear, paste into lockDown's search box, and the app dies (exit 139). So **0.4.0 and `main` have this bug today**.
+#4 fixes it.
 
 ## Looked at, deliberately not changed
 
