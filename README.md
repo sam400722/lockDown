@@ -3,6 +3,10 @@
 A password, notes and identity vault for Windows, Linux and Android, and a test bed for research into stronger
 vault security. **Experimental: not audited, don't trust it with anything you can't afford to lose yet.**
 
+![The lockDown vault on Windows: a task pane on the left, the item list in the middle and a login on the right](docs/screenshots/vault.png)
+
+More in [Look](#look).
+
 ## Install
 
 Download from [Releases](https://github.com/sam400722/lockDown/releases). From v0.4.1, check the download first
@@ -143,6 +147,18 @@ pane, notification balloons and an auto-lock countdown in the status bar. The wi
 Controls come from [XP.css](https://github.com/botoxparty/XP.css) (MIT, vendored in `app/ui/vendor/` with its
 license); the icons are drawn for lockDown. The redesign followed the checks in
 [unslop](https://github.com/heydamir/unslop) by Damir Sokolovsky (CC BY 4.0): no emoji, one spacing grid, plain copy.
+
+These screenshots are from Windows. Everything in them comes from a throwaway demo vault: names, passwords and
+recovery words are made up and open nothing.
+
+| | |
+|---|---|
+| ![Lock screen: master password, with the key file found](docs/screenshots/unlock.png) **Unlocking.** The master password, plus the key file, found by itself. | ![Creating a vault: choose a master password and type it twice](docs/screenshots/create.png) **A new vault.** The master password, typed twice. |
+| ![The key file step: save it somewhere that isn't this computer's lockDown folder](docs/screenshots/key-file.png) **The key file.** It's saved off the PC, ideally on a USB stick. | ![24 numbered recovery words](docs/screenshots/recovery-words.png) **Recovery words.** The key file as 24 words on paper. |
+| ![A login with its password shown](docs/screenshots/password-shown.png) **A password shown.** Rust draws it as a picture, so the page never holds the text. | ![Editing a login: fields with drag grips, remove buttons and Add buttons](docs/screenshots/edit.png) **Editing.** Drag fields to reorder them. |
+| ![The password generator: a 24-character password, a length slider and a symbols checkbox](docs/screenshots/generator.png) **Generator.** Length and symbols. | |
+
+To make them again after a change to the look: `cargo build -p lockdown`, then `python tests/screenshots.py`. It uses a demo vault in a temporary folder, and DevTools captures the page itself, not your screen.
 
 ## Known weaknesses (being worked on, see [RESEARCH.md](RESEARCH.md))
 
