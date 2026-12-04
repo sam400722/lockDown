@@ -53,7 +53,7 @@ class KeyStorePlugin(private val activity: Activity) : Plugin(activity) {
         if (strongBox && Build.VERSION.SDK_INT >= 28) spec.setIsStrongBoxBacked(true)
         // Unusable while the phone is locked: something running in the background then can't unwrap the key file.
         // lockDown only needs it when you unlock the vault, which you do on an unlocked phone. Applies to keys made
-        // from now on; a key made before keeps working as it was.
+        // from now on; a key made before keeps working as it was until the app is reinstalled or its data cleared.
         if (Build.VERSION.SDK_INT >= 28) spec.setUnlockedDeviceRequired(true)
         val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
         gen.init(spec.build())
