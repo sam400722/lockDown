@@ -3,6 +3,8 @@
 A password, notes and identity vault for Windows, Linux and Android, and a test bed for research into stronger
 vault security. **Experimental: not audited, don't trust it with anything you can't afford to lose yet.**
 
+**Made with AI**
+
 ![The lockDown vault on Windows: a task pane on the left, the item list in the middle and a login on the right](docs/screenshots/vault.png)
 
 More in [Look](#look).
