@@ -167,6 +167,21 @@ cargo tauri build                                   # from app/src-tauri: Window
 cargo tauri android build --apk --target aarch64    # signed APK; needs gen/android/keystore.properties (git-ignored)
 ```
 
+## Fuzzing
+
+`core/fuzz` throws random and mutated bytes at every reader of untrusted input: a vault file (`open_vault`), an
+export (`import`), a key file (`key_file`) and typed recovery words (`recovery_words`). Needs nightly Rust and
+`cargo install cargo-fuzz`:
+
+```
+cd core/fuzz
+cargo +nightly run --release --bin seeds   # once: writes a real vault, export and key file into corpus/
+cargo +nightly fuzz run open_vault -- -max_total_time=1500 -timeout=20
+```
+
+A crash, a panic, or one input taking over 20 s is a failure. The 20 s check found that a crafted header could ask
+for minutes of key derivation, which is why the KDF settings now have ceilings (PARANOID.md).
+
 ## Recovery words
 
 The key file can also be written on paper: **Recovery words** (sidebar or Tools; also offered right after

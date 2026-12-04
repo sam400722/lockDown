@@ -1,0 +1,53 @@
+# Fuzzing lockDown's readers of untrusted bytes (README "Fuzzing"). Needs nightly and cargo-fuzz:
+#   cargo +nightly fuzz run open_vault        (from core/)
+# Not part of the workspace build.
+[package]
+name = "lockdown-core-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+lockdown-core = { path = ".." }
+
+[workspace]
+
+[[bin]]
+name = "open_vault"
+path = "fuzz_targets/open_vault.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "import"
+path = "fuzz_targets/import.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "key_file"
+path = "fuzz_targets/key_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "recovery_words"
+path = "fuzz_targets/recovery_words.rs"
+test = false
+doc = false
+bench = false
+
+# Writes starting files for the corpus: a real vault, export and key file (tiny test KDF settings).
+[[bin]]
+name = "seeds"
+path = "src/seeds.rs"
+test = false
+doc = false
+bench = false
