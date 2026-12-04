@@ -170,7 +170,11 @@ const clearSlot = (slot) => invoke("secure_input", { slot, op: "clear" }).catch(
 async function secretCanvas(source, like) {
   const dpr = window.devicePixelRatio || 1;
   const b = await invoke("render_secret", { source, px: Math.round(14 * dpr) });
-  const c = h("canvas", { class: "secretImg", width: b.width, height: b.height, role: "img", "aria-label": "Password, shown as a picture" });
+  return bitmapCanvas(b, dpr, like, "Password, shown as a picture");
+}
+/** One of Rust's coverage bitmaps on a canvas, in the text colour of `like`. */
+function bitmapCanvas(b, dpr, like, label) {
+  const c = h("canvas", { class: "secretImg", width: b.width, height: b.height, role: "img", "aria-label": label });
   c.style.width = `${b.width / dpr}px`; c.style.height = `${b.height / dpr}px`;
   const [r, g, bl] = (getComputedStyle(like || document.body).color.match(/\d+/g) || [0, 0, 0]).map(Number);
   const ctx = c.getContext("2d"), img = ctx.createImageData(b.width, b.height), a = atob(b.alpha);
@@ -257,7 +261,9 @@ function showKeyFile() {
   $("kfBrowse").textContent = keyFilePath === "phone" ? "Use another" : st.mobile ? "Pick it" : "Browse";
   // Phones have no USB drives to search again.
   $("kfAgain").classList.toggle("hidden", !!keyFilePath || st.mobile);
+  $("kfWords").classList.toggle("hidden", !!keyFilePath);
 }
+$("kfWords").addEventListener("click", (e) => { e.preventDefault(); recoverWithWords(); });
 $("kfBrowse").addEventListener("click", async (e) => {
   e.preventDefault();
   const p = await T.dialog.open({ multiple: false, directory: false, filters: st.mobile ? undefined : [{ name: "lockDown key file", extensions: ["ldkey"] }] });
@@ -296,6 +302,9 @@ $("forgot").addEventListener("click", (e) => {
         "There is no reset and no back door: that is what keeps it safe." }),
       h("p", { text: "You can set this vault aside and create a new, empty one. Everything in the old vault stays locked away. " +
         "It is kept, still encrypted, in case you remember the password or find the key file later." }),
+      h("p", {}, "Lost only the key file, and wrote down its recovery words? ",
+        h("a", { href: "#", text: "Rebuild the key file from them", onclick: (ev) => { ev.preventDefault(); closeModal(); recoverWithWords(); } }),
+        " instead."),
       h("p", { text: "To go ahead, type DELETE below." }),
       word, msg)),
     h("div", { class: "buttons" }, go, cancel));
@@ -312,7 +321,7 @@ T.event.listen("tauri://drag-drop", (ev) => {
 
 /** Asks where to save a new key file. Debug builds under test use a test folder instead of the dialog. */
 async function pickNewKeyFilePath(name = "lockDown.ldkey") {
-  if (st.testKeyDir) return `${st.testKeyDir}\\${Date.now()}-${name}`;
+  if (st.testKeyDir) return `${st.testKeyDir}${st.testKeyDir.includes("\\") ? "\\" : "/"}${Date.now()}-${name}`;
   return T.dialog.save({ defaultPath: name, filters: st.mobile ? undefined : [{ name: "lockDown key file", extensions: ["ldkey"] }] });
 }
 
@@ -332,15 +341,123 @@ async function keyFileStep() {
 async function offerKeyFileCopy() {
   if (!(await ask("Save a second copy of the key file somewhere else? If the first copy is lost, this one still opens the vault.",
     { title: "A second copy", yes: "Save a copy", no: "Not now", kind: "info" }))) return;
-  await saveKeyFileCopy();
+  await saveKeyFileCopy(true);
 }
-async function saveKeyFileCopy() {
+/**
+ * Asks for the master password again before the key file is handed out (a copy, or its recovery words), and has
+ * Rust check it. Rust then allows that for a minute. Resolves false if the user backs out.
+ */
+async function confirmPassword(why) {
+  let hint = why;
+  for (;;) {
+    const slot = await askPassword("Master password", hint, false);
+    if (slot == null) return false;
+    toast("Checking the password…", 15000);
+    try { await invoke("confirm_master_password", { passwordSlot: slot }); $("toast").classList.add("hidden"); return true; }
+    catch (e) { $("toast").classList.add("hidden"); hint = `${errText(e)} ${why}`; }
+  }
+}
+/** `confirmed`: the password was just typed (right after creating the vault), so Rust doesn't need it again. */
+async function saveKeyFileCopy(confirmed = false) {
+  if (!confirmed && !(await confirmPassword("Type your master password to save a copy of the key file."))) return;
   for (;;) {
     const p = await pickNewKeyFilePath("lockDown copy.ldkey");
     if (!p) return;
     try { await invoke("save_key_file_copy", { path: p }); toast("Key file copy saved."); return; }
     catch (e) { if (!(await ask(errText(e) + " Try another place?", { title: "Key file copy" }))) return; }
   }
+}
+
+// ------------------------------------------------------------------ recovery words: the key file written out
+/** Recovery words drawn by Rust, one picture a word, numbered, into `grid`: typed into `slot`, or the vault's own. */
+async function drawWords(grid, slot = null) {
+  const dpr = window.devicePixelRatio || 1;
+  const pics = await invoke("draw_words", { slot, px: Math.round(14 * dpr) });
+  grid.replaceChildren(...pics.map((b) => bitmapCanvas(b, dpr, grid, "A recovery word, shown as a picture")));
+}
+
+/** Shows the vault's 24 recovery words, to copy onto paper. `confirmed` as for saveKeyFileCopy. */
+async function showRecoveryWords(confirmed = false) {
+  if (!confirmed && !(await confirmPassword("Type your master password to see your recovery words."))) return;
+  const grid = h("div", { class: "wordGrid" });
+  modal("Recovery words",
+    h("div", { class: "ask" }, icon("info", 32), h("div", {},
+      h("p", { text: "These 24 words are your key file, written out. Copy them onto paper, in order, and keep it somewhere " +
+        "safe away from the key file. If every copy of the key file is lost, the words rebuild it, and with your master password " +
+        "they open the vault again." }))),
+    grid,
+    h("p", { class: "note", text: "The words alone can't open the vault, but don't photograph them, store them on a computer or " +
+      "type them anywhere except lockDown: anyone with them and your password has everything." }),
+    h("div", { class: "buttons" }, h("button", { class: "default", text: "Done", onclick: closeModal })));
+  try { await drawWords(grid); } catch (e) { closeModal(); toast(errText(e)); }
+}
+
+/** After creating: offer to write down the recovery words. */
+async function offerRecoveryWords() {
+  if (!(await ask("Write down your recovery words? They're your key file as 24 words on paper: if every copy of the key file is lost, " +
+    "they rebuild it. You can also see them later under Tools, after typing your master password.", { title: "Recovery words", yes: "Show them", no: "Later", kind: "info" }))) return;
+  await showRecoveryWords(true);
+}
+
+/** Lost key file: type the recovery words into a password box (they stay in Rust), and Rust rebuilds the file. */
+function recoverWithWords() {
+  const input = h("input", { type: "password", class: "wordsBox", "aria-label": "Your 24 recovery words" });
+  const status = h("p", { class: "wordsStatus", role: "status",
+    text: "Type or paste the 24 words in order, with spaces between them. The first four letters of each are enough." });
+  const grid = h("div", { class: "wordGrid hidden" });
+  const showBtn = h("button", { text: "Show words" });
+  const go = h("button", { class: "default", text: "Rebuild key file", disabled: true });
+  let shown = false;
+  const box = secureBox(input, undefined, async () => {
+    const c = await invoke("check_recovery_words", { slot: box.slot }).catch(() => null);
+    if (!c) return;
+    go.disabled = !c.complete;
+    status.textContent = c.unknown ? `Word ${c.unknown} isn't one of the recovery words. Check its spelling.`
+      : c.complete ? "All 24 words check out."
+      : c.count > 24 ? `That's ${c.count} words; there should be 24.`
+      : c.count === 24 ? "All 24 words are there, but they don't check out: one is probably mistyped, or two are swapped."
+      : `${c.count} of 24 words.`;
+    if (shown) drawWords(grid, box.slot).catch(() => {});
+  });
+  showBtn.addEventListener("click", async () => {
+    shown = !shown; showBtn.textContent = shown ? "Hide words" : "Show words";
+    grid.classList.toggle("hidden", !shown);
+    if (shown) await drawWords(grid, box.slot).catch(() => {}); else grid.replaceChildren();
+    input.focus();
+  });
+  go.addEventListener("click", async () => {
+    await box.settled();
+    const p = await pickNewKeyFilePath();
+    if (!p) return;
+    go.disabled = true;
+    try {
+      await invoke("restore_key_file", { wordsSlot: box.slot, keyFilePath: p });
+      closeModal();
+      keyFilePath = p; showKeyFile(); $("lockErr").textContent = ""; $("pw1").focus();
+      toast("Key file rebuilt and saved. Type your master password to unlock.", 9000);
+    } catch (e) { status.textContent = errText(e); go.disabled = false; }
+  });
+  modal("Rebuild the key file",
+    h("p", { text: "If you wrote down this vault's recovery words, they rebuild its key file. You'll still need your master password to unlock." }),
+    input, status, grid,
+    h("div", { class: "buttons" }, showBtn, go, h("button", { text: "Cancel", onclick: closeModal })));
+  modal.onClose = () => clearSlot(box.slot);
+  setTimeout(() => input.focus()); // after the click that opened it has finished moving focus
+}
+
+/** After too many wrong tries Rust refuses the next for a few seconds: count it down with the button off. */
+function waitBeforeTrying(secs, msg) {
+  const btn = $("lockBtn");
+  clearInterval(waitBeforeTrying.t);
+  waitBeforeTrying.left = secs; btn.disabled = true;
+  const base = msg.replace(/\s*Too many wrong tries.*$/i, "");
+  const tick = () => {
+    const n = waitBeforeTrying.left;
+    if (n <= 0) { clearInterval(waitBeforeTrying.t); btn.disabled = false; $("lockErr").textContent = base && base !== msg ? base : ""; return; }
+    $("lockErr").textContent = `${base && base !== msg ? base + " " : ""}Too many wrong tries: wait ${n} second${n === 1 ? "" : "s"}.`;
+    waitBeforeTrying.left--;
+  };
+  tick(); waitBeforeTrying.t = setInterval(tick, 1000);
 }
 
 // Creating: Enter in the first box moves on to the confirm box instead of submitting half a form.
@@ -382,12 +499,14 @@ $("lockForm").addEventListener("submit", async (e) => {
     const sameDrive = !st.mobile && (await invoke("key_file_same_drive"));
     if (notice) toast(notice, 9000);
     else if (sameDrive) toast("Your key file is on the same drive as the vault, so anyone who copies this drive gets both. Move it to a USB stick (lockDown will find it there).", 10000);
-    if (fresh) await offerKeyFileCopy();
+    if (fresh) { await offerKeyFileCopy(); await offerRecoveryWords(); }
   } catch (err) {
     unlockingView(false);
     $("lockErr").textContent = errText(err);
     pw1.clear(); $("pw1").focus(); // the attempt used up what was typed: type it again
-  } finally { btn.disabled = false; }
+    const wait = /wait (\d+) seconds/.exec(String(err));
+    if (wait) return waitBeforeTrying(Number(wait[1]), errText(err));
+  } finally { if (!waitBeforeTrying.left) btn.disabled = false; }
 });
 
 /** Error text for people: the vault's messages start lower-case, a balloon reads better with a capital. */
@@ -866,6 +985,7 @@ $("tpImport").addEventListener("click", (e) => { e.preventDefault(); doImport();
 $("tpPassword").addEventListener("click", (e) => { e.preventDefault(); doChangePassword(); });
 $("tpLock").addEventListener("click", (e) => { e.preventDefault(); lockNow(); });
 $("tpKeyCopy").addEventListener("click", (e) => { e.preventDefault(); saveKeyFileCopy(); });
+$("tpWords").addEventListener("click", (e) => { e.preventDefault(); showRecoveryWords(); });
 // Screenshot protection (on unless allowed here): screenshots, recording and screen sharing see a black window.
 let allowShots = false;
 function showShots() {
@@ -891,7 +1011,8 @@ $("settingsBtn").addEventListener("click", () => modal("Tools",
     h("button", { onclick: () => { closeModal(); doExport(); } }, icon("export", 32), "Export to a file, for another device"),
     h("button", { onclick: () => { closeModal(); doImport(); } }, icon("import", 32), "Import a file"),
     h("button", { onclick: () => { closeModal(); doChangePassword(); } }, icon("key", 32), "Change master password"),
-    h("button", { onclick: () => { closeModal(); saveKeyFileCopy(); } }, icon("keyfile", 32), "Save a copy of the key file")),
+    h("button", { onclick: () => { closeModal(); saveKeyFileCopy(); } }, icon("keyfile", 32), "Save a copy of the key file"),
+    h("button", { onclick: () => { closeModal(); showRecoveryWords(); } }, icon("note", 32), "Show recovery words (the key file on paper)")),
   h("p", { class: "note", text:
     "How your data is protected (Paranoid): your master password goes through Argon2id and scrypt, mixed with your key file, " +
     "and every key is made twice, from SHA-2 and from SHA-3. Everything is then sealed in four layers of unrelated design, " +

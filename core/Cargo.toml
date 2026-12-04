@@ -1,6 +1,6 @@
 [package]
 name = "lockdown-core"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 license = "MIT"
 
@@ -29,6 +29,6 @@ zeroize = { version = "1.9.2", features = ["derive"] }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Security_Cryptography"] }
 
-# Linux: the in-memory key's page is locked in RAM and kept out of core dumps (memory.rs).
-[target.'cfg(target_os = "linux")'.dependencies]
+# Linux and Android: the in-memory key's page is locked in RAM and kept out of core dumps (memory.rs).
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 libc = "0.2"

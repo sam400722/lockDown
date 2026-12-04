@@ -21,6 +21,7 @@ use lockdown_core::{
     decode_key_file, encode_key_file, file_version, generate_alias, generate_password, is_secret_name, key_file_fingerprint, new_key_file, Item,
     Kdf, KeyFile, MergeReport, Seen, Vault, CURRENT_VERSION, KEY_FILE_LEN,
 };
+use lockdown_core::{check_words, key_file_to_words, split_words, words_to_key_file, WordsCheck};
 use serde::{Deserialize, Serialize};
 use secure::{Bitmap, InputState, Inputs};
 use tauri::{AppHandle, Manager, State};
@@ -42,6 +43,26 @@ struct AppState {
     key_path: Mutex<Option<PathBuf>>,
     /// What's typed in the password boxes, by slot (secure.rs).
     inputs: Inputs,
+    /// Until when the master password counts as just typed, for what hands out the key file (a copy, or its
+    /// recovery words): set by [`confirm_master_password`] and briefly by creating a vault, cleared on lock.
+    confirmed_until: Mutex<Option<std::time::Instant>>,
+}
+
+/// How long a typed master password lets the key file be shown or copied.
+const CONFIRM_SECS: u64 = 60;
+
+fn grant_confirmed(s: &AppState, secs: u64) -> Res<()> {
+    *s.confirmed_until.lock().map_err(err)? = Some(std::time::Instant::now() + std::time::Duration::from_secs(secs));
+    Ok(())
+}
+
+/// Refuses unless the master password was typed again within the last [`CONFIRM_SECS`]: someone at an unlocked
+/// computer can't walk off with the key file or its words without knowing the password.
+fn require_confirmed(s: &AppState) -> Res<()> {
+    match *s.confirmed_until.lock().map_err(err)? {
+        Some(t) if std::time::Instant::now() < t => Ok(()),
+        _ => Err("type your master password again first".into()),
+    }
 }
 
 type Res<T> = Result<T, String>;
@@ -470,9 +491,76 @@ async fn create_vault(app: AppHandle, password_slot: String, key_file_path: Stri
         save(s, &mut v)?;
         keep_key_file(app, s, &key_file_path, &kf)?;
         *s.vault.lock().map_err(err)? = Some(v);
+        // The password was typed seconds ago: the key file copy and recovery words offered next don't ask again.
+        grant_confirmed(s, 120)?;
         Ok(())
     })
     .await
+}
+
+// ---------------------------------------------------------------------------------------------- wrong tries
+
+/// Wrong master passwords (or key files) in a row before each further try has to wait [`WAIT_SECS`].
+const FREE_TRIES: u32 = 3;
+const WAIT_SECS: u64 = 10;
+
+/// Wrong tries in a row, kept on disk (`attempts.json`) so closing and reopening the app doesn't reset them. This
+/// only slows guessing in the app itself: a copied vault is guessed outside it, where each guess still costs the
+/// full Argon2id + scrypt work.
+#[derive(Serialize, Deserialize, Default)]
+struct Attempts {
+    fails: u32,
+    /// Unix seconds before which no new try is taken.
+    wait_until: u64,
+}
+
+fn attempts_path(dir: &Path) -> PathBuf {
+    dir.join("attempts.json")
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn read_attempts(dir: &Path) -> Attempts {
+    std::fs::read(attempts_path(dir)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// How many seconds are left to wait (at most [`WAIT_SECS`], so a clock set back can't stretch it).
+fn seconds_to_wait(dir: &Path) -> u64 {
+    read_attempts(dir).wait_until.saturating_sub(unix_now()).min(WAIT_SECS)
+}
+
+fn wait_message(secs: u64) -> String {
+    format!("too many wrong tries: wait {secs} seconds before trying again")
+}
+
+/// Refuses a try while the wait from earlier wrong ones is running.
+fn check_wait(dir: &Path) -> Res<()> {
+    match seconds_to_wait(dir) {
+        0 => Ok(()),
+        n => Err(wait_message(n)),
+    }
+}
+
+/// Counts a wrong try; from the [`FREE_TRIES`]th on, the next has to wait. Returns the message to show.
+fn note_wrong_try(dir: &Path, why: String) -> String {
+    let mut a = read_attempts(dir);
+    a.fails = a.fails.saturating_add(1);
+    if a.fails >= FREE_TRIES {
+        a.wait_until = unix_now() + WAIT_SECS;
+    }
+    let _ = serde_json::to_vec(&a).map(|b| write_private(&attempts_path(dir), &b));
+    if a.fails >= FREE_TRIES { format!("{why}. {}", capitalize(&wait_message(WAIT_SECS))) } else { why }
+}
+
+fn capitalize(t: &str) -> String {
+    let mut c = t.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+fn note_right_try(dir: &Path) {
+    let _ = std::fs::remove_file(attempts_path(dir));
 }
 
 #[tauri::command]
@@ -480,13 +568,15 @@ async fn create_vault(app: AppHandle, password_slot: String, key_file_path: Stri
 async fn unlock(app: AppHandle, password_slot: String, key_file_path: String) -> Res<Option<String>> {
     blocking(app, move |s, app| {
         let password = s.inputs.take(&password_slot)?;
+        check_wait(&s.dir)?;
         let bytes = std::fs::read(&s.path).map_err(err)?;
         // Version 2 (v0.2.0) opens here too; it is re-saved as version 3 straight away (needs_save).
         if file_version(&bytes).map_err(err)? < 2 {
             return Err("this vault needs upgrading first".into());
         }
         let kf = load_key_file(app, s, &key_file_path)?;
-        let mut v = Vault::open(&bytes, password.as_bytes(), &kf, kdf()).map_err(err)?;
+        let mut v = Vault::open(&bytes, password.as_bytes(), &kf, kdf()).map_err(|e| note_wrong_try(&s.dir, err(e)))?;
+        note_right_try(&s.dir);
         let record = key_record_path(&key_file_path);
         let notice = check_rollback(&seen_files(s, record.as_deref()), &v)?;
         *s.key_path.lock().map_err(err)? = record.clone();
@@ -527,6 +617,7 @@ async fn upgrade_vault(app: AppHandle, password_slot: String, key_file_path: Str
         }
         keep_key_file(app, s, &key_file_path, &kf)?;
         *s.vault.lock().map_err(err)? = Some(v);
+        grant_confirmed(s, 120)?;
         Ok(notice)
     })
     .await
@@ -549,6 +640,7 @@ fn reset_vault(s: State<AppState>, confirm: String) -> Res<String> {
         return Err("lock the vault first".into());
     }
     let dest = set_aside(&s.dir, &s.path)?;
+    note_right_try(&s.dir); // the new vault starts with no wrong tries
     let _ = std::fs::remove_file(memo_path(&s.dir));
     s.inputs.clear_all();
     Ok(dest.to_string_lossy().into_owned())
@@ -586,7 +678,58 @@ fn set_aside(dir: &Path, path: &Path) -> Res<PathBuf> {
 /// key file gets off the phone: to Drive, a USB stick or another app, through the save sheet.
 #[tauri::command]
 fn save_key_file_copy(app: AppHandle, s: State<AppState>, path: String) -> Res<()> {
+    require_confirmed(&s)?;
     with_vault(&s, |v| store_new_key_file(&app, &s, &path, &v.key_file()))
+}
+
+// ---------------------------------------------------------------------------------------------- recovery words
+
+/// Recovery words drawn one picture a word, numbered, so they never reach the page as text: the words typed into
+/// password box `slot`, or with no slot the vault's own key file as its 24 words (lockdown_core::words; unlocked
+/// only, and only just after the master password was typed again, like saving a key file copy).
+#[tauri::command]
+fn draw_words(s: State<AppState>, slot: Option<String>, px: i32) -> Res<Vec<Bitmap>> {
+    let text = match slot {
+        Some(slot) => s.inputs.peek(&slot)?,
+        None => {
+            require_confirmed(&s)?;
+            with_vault(&s, |v| Ok(key_file_to_words(&v.key_file())))?
+        }
+    };
+    split_words(&text)
+        .enumerate()
+        .map(|(i, w)| {
+            let w = Zeroizing::new(w.to_ascii_lowercase());
+            secure::render(&Zeroizing::new(format!("{:>2}. {}", i + 1, w.as_str())), px)
+        })
+        .collect()
+}
+
+/// How far along recovery words typed into a password box are: their count, the first word that isn't one, and
+/// whether all 24 check out. Nothing of the words themselves.
+#[tauri::command]
+fn check_recovery_words(s: State<AppState>, slot: String) -> Res<WordsCheck> {
+    Ok(check_words(&s.inputs.peek(&slot)?))
+}
+
+/// The fingerprint of the key file this computer last opened the vault with, if it remembers one.
+fn remembered_fingerprint(dir: &Path) -> Option<String> {
+    let memo: KeyFileMemo = serde_json::from_slice(&std::fs::read(memo_path(dir)).ok()?).ok()?;
+    Some(memo.fingerprint)
+}
+
+/// Rebuilds a lost key file from its recovery words and saves it where the user chose (never over a file). When
+/// this computer remembers the vault's key file, words for a different one are refused before anything is written;
+/// otherwise the next unlock is the check. The words are wiped from their box once the file is saved.
+#[tauri::command]
+fn restore_key_file(app: AppHandle, s: State<AppState>, words_slot: String, key_file_path: String) -> Res<()> {
+    let kf = words_to_key_file(&s.inputs.peek(&words_slot)?).map_err(err)?;
+    if remembered_fingerprint(&s.dir).is_some_and(|f| f != hex(&key_file_fingerprint(&kf))) {
+        return Err("these words make a different key file from this vault's: check they're the ones written down for this vault".into());
+    }
+    store_new_key_file(&app, &s, &key_file_path, &kf)?;
+    s.inputs.clear(&words_slot)?;
+    Ok(())
 }
 
 /// Drops the unlocked vault; its keys, key file and items are wiped from memory as it goes.
@@ -598,7 +741,28 @@ fn lock(s: State<AppState>) {
     if let Ok(mut k) = s.key_path.lock() {
         *k = None;
     }
+    if let Ok(mut c) = s.confirmed_until.lock() {
+        *c = None;
+    }
     s.inputs.clear_all();
+}
+
+/// Checks the master password again (the full Argon2id + scrypt work, against the saved vault and the key file
+/// it's unlocked with), so the key file can be shown or copied for the next [`CONFIRM_SECS`]. Each wrong guess
+/// costs as much as an unlock attempt.
+#[tauri::command]
+async fn confirm_master_password(app: AppHandle, password_slot: String) -> Res<()> {
+    blocking(app, move |s, _app| {
+        let password = s.inputs.take(&password_slot)?;
+        check_wait(&s.dir)?;
+        let bytes = std::fs::read(&s.path).map_err(err)?;
+        let kf = with_vault(s, |v| Ok(v.key_file()))?;
+        Vault::open(&bytes, password.as_bytes(), &kf, kdf())
+            .map_err(|_| note_wrong_try(&s.dir, "that isn't the master password".to_string()))?;
+        note_right_try(&s.dir);
+        grant_confirmed(s, CONFIRM_SECS)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -986,6 +1150,7 @@ pub fn run() {
                 vault: Mutex::new(None),
                 key_path: Mutex::new(None),
                 inputs: Inputs::default(),
+                confirmed_until: Mutex::new(None),
             });
             Ok(())
         })
@@ -996,6 +1161,10 @@ pub fn run() {
             upgrade_vault,
             reset_vault,
             save_key_file_copy,
+            draw_words,
+            confirm_master_password,
+            check_recovery_words,
+            restore_key_file,
             lock,
             change_password,
             list_items,
@@ -1053,8 +1222,36 @@ mod tests {
             vault: Mutex::new(None),
             key_path: Mutex::new(Some(key.clone())),
             inputs: Inputs::default(),
+            confirmed_until: Mutex::new(None),
         };
         (s, key)
+    }
+
+    #[test]
+    fn wrong_tries_make_the_next_one_wait() {
+        let dir = std::env::temp_dir().join(format!("lockdown-tries-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        note_right_try(&dir);
+        assert!(check_wait(&dir).is_ok());
+        for i in 1..FREE_TRIES {
+            assert_eq!(note_wrong_try(&dir, "wrong".into()), "wrong", "try {i}");
+            assert!(check_wait(&dir).is_ok(), "try {i} shouldn't wait yet");
+        }
+        let m = note_wrong_try(&dir, "wrong".into());
+        assert!(m.starts_with("wrong. Too many wrong tries: wait 10 seconds"), "{m}");
+        let e = check_wait(&dir).unwrap_err();
+        assert!(e.contains("wait 10 seconds") || e.contains("wait 9 seconds"), "{e}");
+        // Kept on disk (owner-only), so reopening the app doesn't reset it.
+        assert!(attempts_path(&dir).exists());
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(attempts_path(&dir)).unwrap().permissions()) & 0o777, 0o600);
+        // A clock set far back can't stretch the wait past 10 seconds.
+        write_private(&attempts_path(&dir), br#"{"fails":3,"wait_until":99999999999}"#).unwrap();
+        assert_eq!(seconds_to_wait(&dir), WAIT_SECS);
+        // A right try clears it.
+        note_right_try(&dir);
+        assert!(check_wait(&dir).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn cleanup(s: &AppState, key: &Path) {

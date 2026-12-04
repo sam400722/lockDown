@@ -27,6 +27,7 @@ pub mod crypto;
 mod legacy;
 pub mod memory;
 pub mod paranoid;
+pub mod words;
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -37,6 +38,7 @@ pub use crypto::KdfParams;
 use crypto::random_bytes;
 use memory::Protected;
 pub use paranoid::{decode_key_file, encode_key_file, key_file_fingerprint, new_key_file, KeyFile, ScryptParams, KEY_FILE_LEN};
+pub use words::{split as split_words, check_words, key_file_to_words, words_to_key_file, WordsCheck, WordsError, WORD_COUNT};
 use paranoid::{KdfSettings, Roots};
 
 pub(crate) const MAGIC: &[u8; 8] = b"LOCKDOWN";

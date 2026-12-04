@@ -1,6 +1,6 @@
 [package]
 name = "lockdown"
-version = "0.4.0"
+version = "0.4.1"
 description = "Post-quantum password, notes and identity vault"
 edition = "2021"
 license = "MIT"
@@ -41,6 +41,10 @@ fontdue = "0.9.5"
 libc = "0.2"
 # Wayland's data-control protocol where the compositor offers it (labwc, sway, KDE...), else X11/XWayland.
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
+
+# Android: the same process hardening as Linux (harden.rs, prctl).
+[target.'cfg(target_os = "android")'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dev-dependencies]
 # So the font drawing used on other platforms is tested here too.

@@ -2233,7 +2233,7 @@ dependencies = [
 
 [[package]]
 name = "lockdown"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "arboard",
  "base64 0.23.1",
@@ -2255,7 +2255,7 @@ dependencies = [
 
 [[package]]
 name = "lockdown-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aes-gcm-siv",
  "argon2",

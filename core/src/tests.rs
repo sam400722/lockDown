@@ -484,3 +484,111 @@ fn the_alias_domain_is_saved_encrypted_and_carried_by_exports() {
     assert_eq!(v.set_alias_domain("  ").as_deref(), Ok(""));
     assert_eq!(open(&v.to_bytes(), PW).unwrap().alias_domain(), "");
 }
+
+#[test]
+fn recovery_words_match_the_bip39_test_vectors() {
+    // From BIP39's published vectors (256-bit entropy).
+    for (bytes, want) in [
+        ([0x00u8; 32], "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art"),
+        ([0x7f; 32], "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title"),
+        ([0x80; 32], "letter advice cage absurd amount doctor acoustic avoid letter advice cage absurd amount doctor acoustic avoid letter advice cage absurd amount doctor acoustic bless"),
+        ([0xff; 32], "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo vote"),
+    ] {
+        assert_eq!(key_file_to_words(&bytes).as_str(), want);
+        assert_eq!(*words_to_key_file(want).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn recovery_words_round_trip_and_forgive_how_they_are_typed() {
+    for _ in 0..50 {
+        let kf = new_key_file();
+        let words = key_file_to_words(&kf);
+        assert_eq!(words.split(' ').count(), WORD_COUNT);
+        assert_eq!(*words_to_key_file(&words).unwrap(), *kf);
+        // Capitals, numbering, commas, new lines, and only the first four letters.
+        let messy: String = words.split(' ').enumerate()
+            .map(|(i, w)| format!("{}. {}{}", i + 1, w[..w.len().min(4)].to_uppercase(), if i % 6 == 5 { "\n" } else { ", " }))
+            .collect();
+        assert_eq!(*words_to_key_file(&messy).unwrap(), *kf, "{messy}");
+        assert!(check_words(&messy).complete);
+    }
+}
+
+#[test]
+fn recovery_word_mistakes_are_caught_without_repeating_the_words() {
+    let kf = [0x5au8; 32];
+    let words = key_file_to_words(&kf);
+    let list: Vec<&str> = words.split(' ').collect();
+
+    assert_eq!(words_to_key_file(&list[..23].join(" ")), Err(WordsError::WrongCount(23)));
+    assert_eq!(words_to_key_file(""), Err(WordsError::WrongCount(0)));
+    let mut typo = list.clone();
+    typo[6] = "qqqq";
+    assert_eq!(words_to_key_file(&typo.join(" ")), Err(WordsError::UnknownWord(7)));
+    // "ab" is too short to name one word.
+    typo[6] = "ab";
+    assert_eq!(words_to_key_file(&typo.join(" ")), Err(WordsError::UnknownWord(7)));
+    // Two different words swapped: still all real words, so the checksum has to catch it (it misses 1 in 256).
+    let mut swapped = list.clone();
+    let j = (1..24).find(|&j| swapped[j] != swapped[0]).unwrap();
+    swapped.swap(0, j);
+    assert_eq!(words_to_key_file(&swapped.join(" ")), Err(WordsError::Checksum));
+    for e in [WordsError::UnknownWord(7), WordsError::Checksum, WordsError::WrongCount(3)] {
+        assert!(list.iter().all(|w| !e.to_string().contains(&format!(" {w} "))), "{e}");
+    }
+
+    let c = check_words(&list[..5].join(" "));
+    assert_eq!(c, WordsCheck { count: 5, unknown: None, complete: false });
+    let c = check_words(&format!("{} zzzz {}", list[0], list[1]));
+    assert_eq!(c, WordsCheck { count: 3, unknown: Some(2), complete: false });
+    assert!(check_words(&words).complete);
+}
+
+#[test]
+fn recovery_words_survive_tricky_input() {
+    let kf = new_key_file();
+    let words = key_file_to_words(&kf);
+    let list: Vec<&str> = words.split(' ').collect();
+    let ok = |text: &str| assert_eq!(*words_to_key_file(text).unwrap(), *kf, "{text:?}");
+
+    // Tabs, new lines, Windows line ends, runs of spaces, leading and trailing space.
+    ok(&format!("  {}  ", list.join("\t")));
+    ok(&list.join("\r\n"));
+    ok(&list.join("   ,  "));
+    ok(&list.join(";"));
+    // Numbering in its usual forms, glued on or spaced.
+    ok(&list.iter().enumerate().map(|(i, w)| format!("{}){w}", i + 1)).collect::<Vec<_>>().join(" "));
+    ok(&list.iter().enumerate().map(|(i, w)| format!("{}: {w}", i + 1)).collect::<Vec<_>>().join("\n"));
+    // The longest list there can be, numbered and comma-separated, fits in a password box (512 characters).
+    let mut longest: Vec<&str> = include_str!("bip39_english.txt").split_whitespace().collect();
+    longest.sort_by_key(|w| std::cmp::Reverse(w.len()));
+    let pasted: String = longest[..24].iter().enumerate().map(|(i, w)| format!("{}. {w},\n", i + 1)).collect();
+    assert!(pasted.chars().count() < 512, "{}", pasted.len());
+    assert_eq!(check_words(&pasted).count, 24);
+
+    // Too many words, empty, only separators.
+    assert_eq!(words_to_key_file(&format!("{} zoo", words.as_str())), Err(WordsError::WrongCount(25)));
+    for blank in ["", "   ", "\n\t", ",,, ;;", "1. 2. 3."] {
+        assert_eq!(words_to_key_file(blank), Err(WordsError::WrongCount(0)), "{blank:?}");
+    }
+    // A word with letters past the real one, or a near miss, isn't guessed at.
+    let mut bad = list.clone();
+    let longer = format!("{}x", list[3]);
+    bad[3] = &longer;
+    assert_eq!(words_to_key_file(&bad.join(" ")), Err(WordsError::UnknownWord(4)));
+    // Accents, other scripts, emoji, control characters and a lone combining mark: refused, never a panic.
+    for odd in ["abandón", "абандон", "aban\u{301}", "🔑", "zoo\u{0}", "\u{301}", "ＡＢＡＮＤＯＮ"] {
+        let mut t = list.clone();
+        t[0] = odd;
+        assert!(matches!(words_to_key_file(&t.join(" ")), Err(WordsError::UnknownWord(1))), "{odd:?}");
+        let _ = check_words(odd);
+    }
+    // A three-letter word that starts longer ones ("act", "action") is read as itself.
+    assert_eq!(check_words("act").unknown, None);
+    let mut withact = vec!["act"; 23];
+    withact.push("act");
+    let _ = words_to_key_file(&withact.join(" ")); // checksum decides; no panic either way
+    // A huge paste doesn't hang or panic.
+    let _ = check_words(&"abandon ".repeat(100_000));
+}

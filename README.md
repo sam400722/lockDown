@@ -3,6 +3,49 @@
 A password, notes and identity vault for Windows, Linux and Android, and a test bed for research into stronger
 vault security. **Experimental: not audited, don't trust it with anything you can't afford to lose yet.**
 
+## Install
+
+Download from [Releases](https://github.com/sam400722/lockDown/releases). From v0.4.1, check the download first
+(see [Verifying a download](#verifying-a-download)).
+
+| System | Latest | File | How |
+|---|---|---|---|
+| Debian, Ubuntu, Mint | 0.4.1 | `lockDown_0.4.1_amd64.deb` | `sudo apt install ./lockDown_0.4.1_amd64.deb` |
+| Fedora, openSUSE | 0.4.1 | `lockDown-0.4.1-1.x86_64.rpm` | `sudo dnf install ./lockDown-0.4.1-1.x86_64.rpm` |
+| Any Linux (Arch too) | 0.4.1 | `lockDown_0.4.1_amd64.AppImage` | `chmod +x lockDown_0.4.1_amd64.AppImage`, then run it |
+| Windows 10/11 | 0.3.0 | `lockDown_0.3.0_x64-setup.exe` | Run it. It isn't code-signed, so SmartScreen warns: *More info > Run anyway* |
+| Android 7+ | 0.3.0 | `lockdown-0.3.0.apk` | Open it on the phone and allow installing from that app. Not yet tested on a real phone |
+
+There's no macOS build. Windows and Android haven't had a release since 0.3.0: build them from source for the
+newest version. Vaults move between systems with **Export** / **Import**, or by copying the vault and the key file.
+
+### From source
+
+You need [Rust](https://rustup.rs) (stable) on every system.
+
+**Linux:** WebKitGTK 4.1 and build tools:
+
+```
+sudo pacman -S --needed webkit2gtk-4.1 base-devel libappindicator-gtk3 librsvg                      # Arch
+sudo apt install libwebkit2gtk-4.1-dev build-essential libssl-dev libayatana-appindicator3-dev librsvg2-dev  # Debian/Ubuntu
+sudo dnf install webkit2gtk4.1-devel openssl-devel libappindicator-gtk3-devel librsvg2-devel          # Fedora
+```
+
+Then from the repo folder:
+
+```
+./run.sh            # open the app
+./run.sh install    # add it to your applications menu (~/.local/bin); run again after pulling updates
+./run.sh build      # .deb, .rpm and AppImage (needs: cargo install tauri-cli --version "^2" --locked)
+./run.sh test       # the tests
+```
+
+**Windows:** Rust with the MSVC toolchain (Visual Studio Build Tools, "Desktop development with C++"). WebView2
+comes with Windows 10/11. Double-click `run.bat`, or from a terminal `run.bat` (open), `run.bat build` (installer),
+`run.bat test`.
+
+**Android:** see [Build](#build) (JDK 21, Android SDK 36+, NDK 30, Tauri CLI 2).
+
 ## What works today (v0.4, desktop)
 
 - **Paranoid, always on** ([PARANOID.md](PARANOID.md)): master password **and a key file**. The password goes
@@ -13,7 +56,12 @@ vault security. **Experimental: not audited, don't trust it with anything you ca
   or either AEAD holds (PARANOID.md 8.2). Unlocking takes about 2.3 s on purpose.
 - **The key file** is made when the vault is created and must be saved away from the vault (a USB stick is ideal).
   The desktop remembers where it is (path and a one-way fingerprint, never the key) and looks for it on other
-  drives if it moved. A second copy can be saved any time. Lose every copy and the vault can't be opened.
+  drives if it moved. A second copy can be saved any time (after typing the master password again), and it can be
+  written on paper as 24 [recovery words](#recovery-words). Lose every copy and the words, and the vault can't be
+  opened.
+- **Wrong tries slow down**: after 3 wrong master passwords in a row, each further try waits 10 seconds (kept on
+  disk, so restarting the app doesn't reset it; enforced in Rust, not the page). This only slows guessing in the
+  app; a copied vault is guessed outside it, where the 1 GiB Argon2id + scrypt cost per guess is what protects it.
 - Logins, notes and identities; titles, usernames, URLs and sizes are encrypted too (body padded to size buckets).
 - **Encrypted export/import** between devices: an export is sealed like the vault, with its own password and the
   same key file; importing merges (newest edit wins, deletions carry over). Old v0.1 exports still import.
@@ -106,8 +154,8 @@ license); the icons are drawn for lockDown. The redesign followed the checks in
 
 ## Run
 
-Double-click `run.bat`, or from a terminal: `run.bat` opens the desktop app (reloads when the interface
-changes), `run.bat build` makes the Windows installer, `run.bat test` runs every test.
+See [From source](#from-source): `run.bat` on Windows, `./run.sh` on Linux. With the Tauri CLI installed, both open
+the app in dev mode, which reloads when the interface files change.
 
 ## Build
 
@@ -115,9 +163,46 @@ Needs Rust (stable, MSVC), the Tauri CLI 2, and for Android: JDK 21, Android SDK
 (`ANDROID_HOME`, `NDK_HOME`, `JAVA_HOME` set).
 
 ```
-cargo tauri build                                   # Windows installer (from app/src-tauri)
+cargo tauri build                                   # from app/src-tauri: Windows installer, or on Linux .deb/.rpm/AppImage
 cargo tauri android build --apk --target aarch64    # signed APK; needs gen/android/keystore.properties (git-ignored)
 ```
+
+## Recovery words
+
+The key file can also be written on paper: **Recovery words** (sidebar or Tools; also offered right after
+creating a vault) shows it as 24 words, after you type the master password again. **Save a copy of the key file**
+asks for it too, so someone at your unlocked computer can't take the key file either way. If every copy of the key file is lost, **Use recovery words** on the lock screen (or
+the *Forgot your password or lost the key file?* link) rebuilds an identical key file from them; the master
+password is still needed to unlock. So the sheet of words alone opens nothing, and a forgotten password still can't
+be recovered: that's deliberate.
+
+- The encoding is standard [BIP39](https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki): the 2048-word
+  English list (`core/src/bip39_english.txt`, unchanged) and an 8-bit checksum, so a mistyped or swapped word is
+  caught. The first four letters of each word are enough, and capitals, commas and numbering don't matter.
+- The words never reach the page as text: they're shown as pictures drawn by Rust and typed into a password box
+  whose characters stay in Rust, like passwords.
+- On a computer that has opened the vault before, words for a different key file are refused before anything is
+  written.
+
+## Verifying a download
+
+Releases from v0.4.1 on are signed with [minisign](https://jedisct1.github.io/minisign/). Each package has a
+`.minisig` file next to it. The signing key never touches GitHub, so a release swapped by someone who got into the
+GitHub account won't pass this check. The public key (also in [`minisign.pub`](minisign.pub)):
+
+```
+RWS2MZMMrRBPYlJ+jpM23W2Loiwi1Vwia2CaHzCmglsLX4AmWAv2GbaT
+```
+
+Download the package and its `.minisig` into one folder, then:
+
+```
+minisign -Vm lockDown_0.4.1_amd64.AppImage -P RWS2MZMMrRBPYlJ+jpM23W2Loiwi1Vwia2CaHzCmglsLX4AmWAv2GbaT
+```
+
+`Signature and comment signature verified` means it's genuine; anything else means don't run it. This key will
+not change: a release signed with a different one is not from this project. (Install minisign with
+`pacman -S minisign`, `apt install minisign` or `dnf install minisign`.)
 
 ## Email aliases
 

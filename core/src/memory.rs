@@ -130,18 +130,18 @@ mod imp {
     use zeroize::Zeroizing;
 
     use crate::crypto::{random_bytes, random_key};
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     use crate::crypto::Key;
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     fn key() -> &'static [u8] {
         static KEY: OnceLock<Key> = OnceLock::new();
         KEY.get_or_init(random_key).as_ref()
     }
 
-    /// Linux: the key on a page of its own, locked in RAM (not swapped), excluded from core dumps and zeroed in a
+    /// Linux and Android: the key on a page of its own, locked in RAM (not swapped), excluded from core dumps and zeroed in a
     /// forked child. Kept for the whole run. If the page can't be had, falls back to an ordinary allocation.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn key() -> &'static [u8] {
         static KEY: OnceLock<&'static [u8]> = OnceLock::new();
         KEY.get_or_init(|| {

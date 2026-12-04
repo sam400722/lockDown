@@ -135,7 +135,7 @@ mod imp {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod imp {
     pub fn protect_process() -> Result<(), String> {
         // SAFETY: prctl with PR_SET_DUMPABLE takes one integer argument and touches no memory of ours.
@@ -150,7 +150,7 @@ mod imp {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
 mod imp {
     pub fn protect_process() -> Result<(), String> {
         Ok(())

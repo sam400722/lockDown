@@ -19,8 +19,9 @@ use std::sync::Mutex;
 use serde::Serialize;
 use zeroize::{Zeroize, Zeroizing};
 
-/// Longest password a box takes, in characters.
-pub const MAX_CHARS: usize = 256;
+/// Longest password a box takes, in characters. Room for 24 recovery words pasted with numbering and commas
+/// (the longest such list is about 310 characters).
+pub const MAX_CHARS: usize = 512;
 /// Bytes reserved up front for each slot (UTF-8 worst case), so typing never reallocates the buffer and leaves an
 /// unwiped copy of the first characters behind.
 const CAPACITY: usize = MAX_CHARS * 4;

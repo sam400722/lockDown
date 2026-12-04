@@ -4,6 +4,7 @@
 #                     without it: a release build, run directly)
 #   ./run.sh build    build Linux packages (.deb, .rpm, AppImage) into target/release/bundle/ (needs the Tauri CLI)
 #   ./run.sh install  put lockDown in your applications menu (~/.local/bin, ~/.local/share/applications)
+#   ./run.sh sign     sign the built packages with your minisign key (see "Verifying a download" in the README)
 #   ./run.sh test     run the core and app tests (the end-to-end test drives WebView2 and is Windows-only)
 #
 # Needs Rust (https://rustup.rs or your distro's package) and WebKitGTK 4.1:
@@ -58,12 +59,27 @@ EOF
         command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -t "$HOME/.local/share/icons/hicolor" || true
         echo "Installed: lockDown is in your applications menu."
         ;;
+    sign)
+        # Signs the built packages with your minisign key, so a download can be checked against minisign.pub.
+        # The secret key stays off GitHub: ~/.minisign/minisign.key, or set LOCKDOWN_SIGNING_KEY (e.g. a USB stick).
+        command -v minisign >/dev/null || { echo "minisign isn't installed (Arch: sudo pacman -S minisign)"; exit 1; }
+        key="${LOCKDOWN_SIGNING_KEY:-$HOME/.minisign/minisign.key}"
+        [ -f "$key" ] || { echo "No signing key at $key. Make one with: minisign -G -p minisign.pub -s $key"; exit 1; }
+        version="$(sed -n 's/^version = "\(.*\)"/\1/p' app/src-tauri/Cargo.toml | head -1)"
+        mapfile -t files < <(find target/release/bundle -maxdepth 2 -type f \( -name "*_${version}_*.deb" -o -name "*-${version}-*.rpm" -o -name "*_${version}_*.AppImage" \))
+        [ "${#files[@]}" -gt 0 ] || { echo "No $version packages in target/release/bundle; run ./run.sh build first"; exit 1; }
+        for f in "${files[@]}"; do
+            minisign -S -s "$key" -m "$f" -t "lockDown $version $(basename "$f")"
+            minisign -V -p minisign.pub -m "$f" -q
+            echo "signed: $f.minisig"
+        done
+        ;;
     test)
         cargo test --release -p lockdown-core
         cargo test --release -p lockdown
         ;;
     *)
-        echo "usage: ./run.sh [run|build|install|test]"
+        echo "usage: ./run.sh [run|build|install|sign|test]"
         exit 2
         ;;
 esac
