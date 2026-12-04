@@ -26,17 +26,17 @@ if /i "%MODE%"=="run" (
 )
 if /i "%MODE%"=="build" (
     pushd app\src-tauri
-    cargo tauri build
+    cargo tauri build -- --locked
     popd
     dir /b target\release\bundle\nsis\*.exe
     goto :end
 )
 if /i "%MODE%"=="test" (
-    cargo test --release -p lockdown-core || goto :fail
-    cargo test --release -p lockdown || goto :fail
+    cargo test --release --locked -p lockdown-core || goto :fail
+    cargo test --release --locked -p lockdown || goto :fail
     rem Dev mode builds a window that loads from a dev server; touching the config makes this build embed the page again
     copy /b app\src-tauri\tauri.conf.json +,, app\src-tauri\tauri.conf.json >nul
-    cargo build -p lockdown || goto :fail
+    cargo build --locked -p lockdown || goto :fail
     python tests\e2e_desktop.py || goto :fail
     goto :end
 )

@@ -36,9 +36,17 @@ Then from the repo folder:
 ```
 ./run.sh            # open the app
 ./run.sh install    # add it to your applications menu (~/.local/bin); run again after pulling updates
+./run.sh install-system   # the same, but in /usr/local and owned by root (asks for sudo): safer, see below
 ./run.sh build      # .deb, .rpm and AppImage (needs: cargo install tauri-cli --version "^2" --locked)
 ./run.sh test       # the tests
 ```
+
+Builds use `--locked`: exactly the dependency versions in `Cargo.lock`, the ones the daily audit checks.
+
+`install` puts the app where any program running as you can replace it, with a copy that looks the same and records
+your password. `install-system` (and the .deb and .rpm) put it where only root can change it. It doesn't stop
+everything a program running as you could do (it could still add its own launcher to your menu), but it closes the
+quiet swap of the app itself.
 
 **Windows:** Rust with the MSVC toolchain (Visual Studio Build Tools, "Desktop development with C++"). WebView2
 comes with Windows 10/11. Double-click `run.bat`, or from a terminal `run.bat` (open), `run.bat build` (installer),
