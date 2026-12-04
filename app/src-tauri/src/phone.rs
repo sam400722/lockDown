@@ -84,13 +84,36 @@ pub fn load_key_file(app: &AppHandle, dir: &Path) -> Res<KeyFile> {
 }
 
 /// Reads a key file from a link the file picker gave (Rust gets a file descriptor; the bytes never reach the page).
+/// At most 4 KiB is read: a real key file is 50 bytes.
 pub fn read_link(app: &AppHandle, link: &str) -> Res<KeyFile> {
     let mut opts = OpenOptions::new();
     opts.read(true);
-    let mut f = app.fs().open(FilePath::from_str(link).expect("infallible"), opts).map_err(|_| "can't read that key file".to_string())?;
+    let f = app.fs().open(FilePath::from_str(link).expect("infallible"), opts).map_err(|_| "can't read that key file".to_string())?;
     let mut bytes = Zeroizing::new(Vec::with_capacity(256));
-    f.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    f.take(4096).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     decode_key_file(&bytes).map_err(|e| e.to_string())
+}
+
+/// Reads a whole file (an export) from a link the file picker gave, refusing one over `max` bytes.
+pub fn read_bytes(app: &AppHandle, link: &str, max: u64) -> Res<Vec<u8>> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    let f = app.fs().open(FilePath::from_str(link).expect("infallible"), opts).map_err(|_| "can't read that file".to_string())?;
+    let mut bytes = Vec::new();
+    f.take(max + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > max {
+        return Err("that file is too big to be a lockDown export".into());
+    }
+    Ok(bytes)
+}
+
+/// Writes a whole file (an export) to a link the save sheet gave.
+pub fn write_bytes(app: &AppHandle, link: &str, bytes: &[u8]) -> Res<()> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).truncate(true);
+    let mut f = app.fs().open(FilePath::from_str(link).expect("infallible"), opts).map_err(|e| format!("can't write there: {e}"))?;
+    f.write_all(bytes).map_err(|e| e.to_string())?;
+    f.sync_all().map_err(|e| e.to_string())
 }
 
 /// Writes a key file to a link the save sheet gave (the sheet has already made the empty file), then reads it back.

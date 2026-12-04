@@ -16,7 +16,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use base64::Engine as _;
 use lockdown_core::{
     decode_key_file, encode_key_file, file_version, generate_alias, generate_password, is_secret_name, key_file_fingerprint, new_key_file, Item,
     Kdf, KeyFile, MergeReport, Seen, Vault, CURRENT_VERSION, KEY_FILE_LEN,
@@ -27,7 +26,6 @@ use secure::{Bitmap, InputState, Inputs};
 use tauri::{AppHandle, Manager, State};
 use zeroize::Zeroizing;
 
-const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 const CLIPBOARD_CLEAR_SECS: u64 = 30;
 const KEY_FILE_EXT: &str = "ldkey";
 
@@ -83,6 +81,40 @@ async fn blocking<T: Send + 'static>(app: AppHandle, f: impl FnOnce(&AppState, &
 
 fn bak_path(path: &Path) -> PathBuf {
     path.with_extension("lockdown.bak")
+}
+
+// ---------------------------------------------------------------------------------------------- reading files
+
+/// The most lockDown reads from a key file (a real one is 50 bytes).
+const MAX_KEY_FILE: u64 = 4 << 10;
+/// The most it reads from a vault, backup or export: far past any real vault, short of exhausting memory.
+const MAX_VAULT_FILE: u64 = 256 << 20;
+/// The most it reads from its own small files (save records, settings, the key-file memo, wrong tries).
+const MAX_SMALL_FILE: u64 = 1 << 20;
+
+/// Reads a file only if it's an ordinary file of at most `max` bytes. Key files are looked for on every drive
+/// plugged in, so whatever is there is untrusted: a pipe or device named `*.ldkey` would block a plain read forever,
+/// and a huge file would fill memory.
+fn read_capped(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind, Read as _};
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(Error::new(ErrorKind::InvalidInput, "not an ordinary file"));
+    }
+    if meta.len() > max {
+        return Err(Error::new(ErrorKind::InvalidData, "file too big"));
+    }
+    let mut out = Vec::with_capacity(meta.len() as usize);
+    std::fs::File::open(path)?.take(max + 1).read_to_end(&mut out)?;
+    if out.len() as u64 > max {
+        return Err(Error::new(ErrorKind::InvalidData, "file too big"));
+    }
+    Ok(out)
+}
+
+/// The vault file (or its backup), capped.
+fn read_vault(path: &Path) -> Res<Vec<u8>> {
+    read_capped(path, MAX_VAULT_FILE).map_err(err)
 }
 
 // ---------------------------------------------------------------------------------------------- private files
@@ -176,7 +208,7 @@ fn seen_files(s: &AppState, key_file: Option<&Path>) -> Vec<PathBuf> {
 
 /// The records in one file. Older versions wrote a single record, not a list.
 fn read_seen_file(p: &Path) -> Vec<Seen> {
-    let Ok(b) = std::fs::read(p) else { return Vec::new() };
+    let Ok(b) = read_capped(p, MAX_SMALL_FILE) else { return Vec::new() };
     serde_json::from_slice::<Vec<Seen>>(&b)
         .or_else(|_| serde_json::from_slice::<Seen>(&b).map(|s| vec![s]))
         .unwrap_or_default()
@@ -275,7 +307,7 @@ fn remember_key_file(dir: &Path, path: &Path, kf: &[u8; KEY_FILE_LEN]) -> Res<()
 }
 
 fn read_key_file(path: &Path) -> Res<KeyFile> {
-    let bytes = Zeroizing::new(std::fs::read(path).map_err(|_| format!("can't read the key file at {}", path.display()))?);
+    let bytes = Zeroizing::new(read_capped(path, MAX_KEY_FILE).map_err(|_| format!("can't read the key file at {}", path.display()))?);
     decode_key_file(&bytes).map_err(err)
 }
 
@@ -345,7 +377,7 @@ fn key_record_path(at: &str) -> Option<PathBuf> {
 /// folder of another drive (USB sticks and the like) whose fingerprint matches. Updates the memory when it finds
 /// it somewhere new.
 fn find_key_file(dir: &Path) -> Option<PathBuf> {
-    let memo: KeyFileMemo = serde_json::from_slice(&std::fs::read(memo_path(dir)).ok()?).ok()?;
+    let memo: KeyFileMemo = serde_json::from_slice(&read_capped(&memo_path(dir), MAX_SMALL_FILE).ok()?).ok()?;
     let matches = |p: &Path| read_key_file(p).map(|kf| hex(&key_file_fingerprint(&kf)) == memo.fingerprint).unwrap_or(false);
     let remembered = PathBuf::from(&memo.path);
     if matches(&remembered) {
@@ -457,7 +489,7 @@ struct Status {
 
 #[tauri::command]
 fn status(s: State<AppState>) -> Status {
-    let version = std::fs::read(&s.path).ok().and_then(|b| file_version(&b).ok()).unwrap_or(0);
+    let version = read_vault(&s.path).ok().and_then(|b| file_version(&b).ok()).unwrap_or(0);
     let test_key_dir = if cfg!(debug_assertions) { std::env::var("LOCKDOWN_TEST_KEYDIR").ok() } else { None };
     Status {
         exists: s.path.exists(),
@@ -523,7 +555,7 @@ fn unix_now() -> u64 {
 }
 
 fn read_attempts(dir: &Path) -> Attempts {
-    std::fs::read(attempts_path(dir)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    read_capped(&attempts_path(dir), MAX_SMALL_FILE).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
 /// How many seconds are left to wait (at most [`WAIT_SECS`], so a clock set back can't stretch it).
@@ -569,7 +601,7 @@ async fn unlock(app: AppHandle, password_slot: String, key_file_path: String) ->
     blocking(app, move |s, app| {
         let password = s.inputs.take(&password_slot)?;
         check_wait(&s.dir)?;
-        let bytes = std::fs::read(&s.path).map_err(err)?;
+        let bytes = read_vault(&s.path)?;
         // Version 2 (v0.2.0) opens here too; it is re-saved as version 3 straight away (needs_save).
         if file_version(&bytes).map_err(err)? < 2 {
             return Err("this vault needs upgrading first".into());
@@ -599,7 +631,7 @@ async fn unlock(app: AppHandle, password_slot: String, key_file_path: String) ->
 async fn upgrade_vault(app: AppHandle, password_slot: String, key_file_path: String) -> Res<Option<String>> {
     blocking(app, move |s, app| {
         let password = s.inputs.take(&password_slot)?;
-        let bytes = std::fs::read(&s.path).map_err(err)?;
+        let bytes = read_vault(&s.path)?;
         if file_version(&bytes).map_err(err)? != 1 {
             return Err("this vault doesn't need upgrading".into());
         }
@@ -611,8 +643,8 @@ async fn upgrade_vault(app: AppHandle, password_slot: String, key_file_path: Str
         store_new_key_file(app, s, &key_file_path, &kf)?;
         *s.key_path.lock().map_err(err)? = key_record_path(&key_file_path);
         save_replacing_backup(s, &mut v)?;
-        let check = Vault::open(&std::fs::read(&s.path).map_err(err)?, password.as_bytes(), &kf, kdf()).map_err(err)?;
-        if check.items().len() != v.items().len() || file_version(&std::fs::read(&s.path).map_err(err)?) != Ok(CURRENT_VERSION) {
+        let check = Vault::open(&read_vault(&s.path)?, password.as_bytes(), &kf, kdf()).map_err(err)?;
+        if check.items().len() != v.items().len() || file_version(&read_vault(&s.path)?) != Ok(CURRENT_VERSION) {
             return Err("the upgraded vault didn't check out; nothing was lost, the backup is untouched".into());
         }
         keep_key_file(app, s, &key_file_path, &kf)?;
@@ -714,7 +746,7 @@ fn check_recovery_words(s: State<AppState>, slot: String) -> Res<WordsCheck> {
 
 /// The fingerprint of the key file this computer last opened the vault with, if it remembers one.
 fn remembered_fingerprint(dir: &Path) -> Option<String> {
-    let memo: KeyFileMemo = serde_json::from_slice(&std::fs::read(memo_path(dir)).ok()?).ok()?;
+    let memo: KeyFileMemo = serde_json::from_slice(&read_capped(&memo_path(dir), MAX_SMALL_FILE).ok()?).ok()?;
     Some(memo.fingerprint)
 }
 
@@ -755,7 +787,7 @@ async fn confirm_master_password(app: AppHandle, password_slot: String) -> Res<(
     blocking(app, move |s, _app| {
         let password = s.inputs.take(&password_slot)?;
         check_wait(&s.dir)?;
-        let bytes = std::fs::read(&s.path).map_err(err)?;
+        let bytes = read_vault(&s.path)?;
         let kf = with_vault(s, |v| Ok(v.key_file()))?;
         Vault::open(&bytes, password.as_bytes(), &kf, kdf())
             .map_err(|_| note_wrong_try(&s.dir, "that isn't the master password".to_string()))?;
@@ -769,7 +801,7 @@ async fn confirm_master_password(app: AppHandle, password_slot: String) -> Res<(
 async fn change_password(app: AppHandle, current_slot: String, new_slot: String) -> Res<()> {
     blocking(app, move |s, _app| {
         let (current, new) = (s.inputs.take(&current_slot)?, s.inputs.take(&new_slot)?);
-        let bytes = std::fs::read(&s.path).map_err(err)?;
+        let bytes = read_vault(&s.path)?;
         with_vault(s, |v| {
             Vault::open(&bytes, current.as_bytes(), &v.key_file(), kdf()).map_err(|_| "the current password is wrong".to_string())?;
             v.change_password(new.as_bytes(), kdf()).map_err(err)?;
@@ -996,22 +1028,64 @@ fn secure_move(s: State<AppState>, from: String, to: String) -> Res<InputState> 
 
 // ---------------------------------------------------------------------------------------------- moving between devices
 
-/// The export file, base64-encoded for the trip to the page, which writes it where the user chose. Sealed with
-/// the same key file as the vault, so importing needs it too.
+/// Exports the vault to the file the user chose. Sealed with the same key file as the vault, so importing needs it
+/// too.
 #[tauri::command]
-async fn export_vault(app: AppHandle, password_slot: String) -> Res<String> {
-    blocking(app, move |s, _app| {
+async fn export_vault(app: AppHandle, password_slot: String, path: String) -> Res<()> {
+    blocking(app, move |s, app| {
         let password = s.inputs.take(&password_slot)?;
-        with_vault(s, |v| Ok(B64.encode(v.export(password.as_bytes()).map_err(err)?)))
+        let bytes = with_vault(s, |v| v.export(password.as_bytes()).map_err(err))?;
+        write_export(app, &path, &bytes)
     })
     .await
 }
 
+/// Writes an export where the user chose. Rust does the file work, so the page never holds the file or can write
+/// anywhere itself. On a computer: never over an existing file, and always as a `.lockdown` file, so nothing else
+/// can be overwritten with it.
+fn write_export(app: &AppHandle, at: &str, bytes: &[u8]) -> Res<()> {
+    #[cfg(target_os = "android")]
+    if is_link(at) {
+        return phone::write_bytes(app, at, bytes);
+    }
+    let _ = app;
+    write_export_file(Path::new(at), bytes)
+}
+
+fn write_export_file(at: &Path, bytes: &[u8]) -> Res<()> {
+    let mut path = at.to_path_buf();
+    if !path.extension().is_some_and(|x| x.eq_ignore_ascii_case("lockdown")) {
+        path.as_mut_os_string().push(".lockdown");
+    }
+    use std::io::Write as _;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut f = o.open(&path).map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists {
+        "a file with that name is already there; pick another name so nothing gets overwritten".to_string()
+    } else {
+        format!("can't write there: {e}")
+    })?;
+    f.write_all(bytes).map_err(err)?;
+    f.sync_all().map_err(err)
+}
+
+/// Reads an export the user picked, capped like a vault.
+fn read_export(app: &AppHandle, at: &str) -> Res<Vec<u8>> {
+    #[cfg(target_os = "android")]
+    if is_link(at) {
+        return phone::read_bytes(app, at, MAX_VAULT_FILE);
+    }
+    let _ = app;
+    read_capped(Path::new(at), MAX_VAULT_FILE).map_err(|e| format!("can't read that file: {e}"))
+}
+
 #[tauri::command]
-async fn import_vault(app: AppHandle, data: String, password_slot: String) -> Res<MergeReport> {
-    blocking(app, move |s, _app| {
+async fn import_vault(app: AppHandle, path: String, password_slot: String) -> Res<MergeReport> {
+    blocking(app, move |s, app| {
         let password = s.inputs.take(&password_slot)?;
-        let bytes = B64.decode(data).map_err(|_| "not a lockDown file".to_string())?;
+        let bytes = read_export(app, &path)?;
         with_vault(s, |v| {
             let r = v.import(&bytes, password.as_bytes()).map_err(err)?;
             save(s, v)?;
@@ -1036,7 +1110,7 @@ fn settings_path(dir: &Path) -> PathBuf {
 }
 
 fn read_settings(dir: &Path) -> Settings {
-    std::fs::read(settings_path(dir)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    read_capped(&settings_path(dir), MAX_SMALL_FILE).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
 #[tauri::command]
@@ -1225,6 +1299,58 @@ mod tests {
             confirmed_until: Mutex::new(None),
         };
         (s, key)
+    }
+
+    #[test]
+    fn untrusted_files_are_read_only_if_ordinary_and_small() {
+        let dir = std::env::temp_dir().join(format!("lockdown-capped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok = dir.join("ok.ldkey");
+        std::fs::write(&ok, encode_key_file(&[7u8; KEY_FILE_LEN])).unwrap();
+        assert_eq!(*read_key_file(&ok).unwrap(), [7u8; KEY_FILE_LEN]);
+        // Bigger than the cap: refused without reading it all.
+        let big = dir.join("big.ldkey");
+        std::fs::File::create(&big).unwrap().set_len(MAX_KEY_FILE + 1).unwrap();
+        assert!(read_key_file(&big).is_err());
+        assert!(read_capped(&big, MAX_KEY_FILE).is_err());
+        // A folder named like a key file.
+        let folder = dir.join("folder.ldkey");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(read_key_file(&folder).is_err());
+        // A pipe named like a key file: a plain read would block forever. This must come back at once.
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("pipe.ldkey");
+            let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+            // SAFETY: mkfifo with a valid NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let f = fifo.clone();
+            std::thread::spawn(move || tx.send(read_key_file(&f).is_err()).unwrap());
+            assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(true), "reading a pipe blocked or worked");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exports_never_overwrite_and_are_always_lockdown_files() {
+        let dir = std::env::temp_dir().join(format!("lockdown-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // No extension: one is added, so the export can't land on some other kind of file.
+        let bashrc = dir.join(".bashrc");
+        std::fs::write(&bashrc, b"keep me").unwrap();
+        write_export_file(&bashrc, b"sealed").unwrap();
+        assert_eq!(std::fs::read(&bashrc).unwrap(), b"keep me");
+        assert_eq!(std::fs::read(dir.join(".bashrc.lockdown")).unwrap(), b"sealed");
+        // An existing export isn't overwritten.
+        let e = write_export_file(&dir.join(".bashrc.lockdown"), b"other").unwrap_err();
+        assert!(e.contains("already there"), "{e}");
+        assert_eq!(read_capped(&dir.join(".bashrc.lockdown"), MAX_VAULT_FILE).unwrap(), b"sealed");
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(dir.join(".bashrc.lockdown")).unwrap().permissions()) & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

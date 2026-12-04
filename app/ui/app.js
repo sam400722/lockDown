@@ -950,8 +950,7 @@ async function doExport() {
   if (!path) return clearSlot(pw);
   toast("Encrypting…", 10000);
   try {
-    const b64 = await invoke("export_vault", { passwordSlot: pw });
-    await T.fs.writeFile(path, Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)));
+    await invoke("export_vault", { passwordSlot: pw, path });
     toast("Exported. Import it with lockDown on your other device.", 4000);
   } catch (e) { toast("Export failed: " + e, 5000); }
 }
@@ -963,9 +962,7 @@ async function doImport() {
   if (!pw) return;
   toast("Decrypting…", 10000);
   try {
-    const bytes = await T.fs.readFile(path);
-    let bin = ""; for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
-    const r = await invoke("import_vault", { data: btoa(bin), passwordSlot: pw });
+    const r = await invoke("import_vault", { path, passwordSlot: pw });
     await refresh();
     toast(`Imported: ${r.added} new, ${r.updated} updated, ${r.deleted} deleted, ${r.unchanged} already up to date.`, 5000);
   } catch (e) { toast("Import failed: " + e, 5000); }
