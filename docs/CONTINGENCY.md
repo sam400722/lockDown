@@ -7,6 +7,39 @@ time it's used.
 lockDown pulls in about 330 crates (Tauri and WebView glue for the most part). It also depends on code that ships
 with the operating system: WebView2 on Windows, WebKitGTK on Linux, Android System WebView, and the OS itself.
 
+## The worst case: how far a compromised library gets
+
+Every crate is compiled into lockDown's own program, so malicious code in any one of them runs *as lockDown*.
+lockDown's protections (the access lists, signed-DLLs-only, screenshot blocking) keep *other* programs out. They do
+nothing against code that's already inside.
+
+**On a user's machine**, while the app runs, it can:
+- read the master password as it's typed;
+- read the key file when it's loaded;
+- unseal every stored password, since the in-memory sealing is tied to lockDown's own process;
+- send it all out (the desktop app has no network code, but nothing at the OS level stops added code from using
+  the network);
+- with the password and key file, open every backup, export and old copy, not just the running vault.
+
+**One unlock with a trojaned version means the whole vault is compromised.** That's why Case D tells users to change
+their stored passwords and start over.
+
+**On the build machine** (your PC, the Linux machine), build scripts and macros run as you while you compile. They
+can reach:
+- the Android signing keystore and the minisign key, and so sign trojaned releases that look genuine;
+- the GitHub login and SSH keys;
+- any vault on that machine.
+
+They can also slip code into the build itself. This is arguably worse than the runtime case.
+
+**What limits it today:**
+- `Cargo.lock` plus `--locked` means a crate can only turn bad when we update it. Published versions can't be
+  changed.
+- Only people who install *and unlock* a bad version are exposed. A stolen vault file alone stays protected.
+- Android has no internet permission.
+- The page has no JavaScript dependencies.
+- The four cipher layers protect against weak math, not malicious code, so they don't help here.
+
 ## How we hear about it
 
 | Signal | Where | State |
