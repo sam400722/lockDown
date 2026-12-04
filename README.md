@@ -19,11 +19,10 @@ Download from [Releases](https://github.com/sam400722/lockDown/releases). From v
 | Debian, Ubuntu, Mint | 0.4.1 | `lockDown_0.4.1_amd64.deb` | `sudo apt install ./lockDown_0.4.1_amd64.deb` |
 | Fedora, openSUSE | 0.4.1 | `lockDown-0.4.1-1.x86_64.rpm` | `sudo dnf install ./lockDown-0.4.1-1.x86_64.rpm` |
 | Any Linux (Arch too) | 0.4.1 | `lockDown_0.4.1_amd64.AppImage` | `chmod +x lockDown_0.4.1_amd64.AppImage`, then run it |
-| Windows 10/11 | 0.3.0 | `lockDown_0.3.0_x64-setup.exe` | Run it. It isn't code-signed, so SmartScreen warns: *More info > Run anyway* |
-| Android 7+ | 0.3.0 | `lockdown-0.3.0.apk` | Open it on the phone and allow installing from that app. Not yet tested on a real phone |
+| Windows 10/11 | 0.4.0 | `lockDown_0.4.0_x64-setup.exe` | Run it. It isn't code-signed, so SmartScreen warns: *More info > Run anyway* |
+| Android 7+ | 0.4.0 | `lockdown-0.4.0.apk` | Open it on the phone and allow installing from that app. Not yet tested on a real phone |
 
-There's no macOS build. Windows and Android haven't had a release since 0.3.0: build them from source for the
-newest version. Vaults move between systems with **Export** / **Import**, or by copying the vault and the key file.
+There's no macOS build. Vaults move between systems with **Export** / **Import**, or by copying the vault and the key file.
 
 ### From source
 
