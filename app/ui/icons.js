@@ -46,12 +46,22 @@ const ICONS = {
   back: `<svg viewBox="0 0 32 32"><circle cx="16" cy="16" r="13" fill="#43a632" stroke="#25701a" stroke-width="2"/><path d="M23 16H10M15.5 10L9.5 16l6 6" fill="none" stroke="#fff" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
 };
 
+// The page's only markup from a string: the icons above, by name. Under Trusted Types (the content security policy
+// requires them where the web view supports them: WebView2, Android) this policy is the one way to set HTML, and it
+// only ever builds an icon from this file, so no string from anywhere else can become markup.
+const iconMarkup = (() => {
+  // Each copy gets its own gradient ids: a copy inside a hidden screen would otherwise blank out the rest.
+  const build = (name, n) => (ICONS[name] || ICONS.note).replace(/(id="|url\(#)(g[A-Za-z]+)/g, `$1$2_${Number(n)}`);
+  return window.trustedTypes && window.trustedTypes.createPolicy
+    ? window.trustedTypes.createPolicy("lockdown-icons", { createHTML: build })
+    : { createHTML: build };
+})();
+
 /** An icon element. `size` in px; the class lets CSS line it up. */
 function icon(name, size = 16) {
   const t = document.createElement("template");
-  // Each copy gets its own gradient ids: a copy inside a hidden screen would otherwise blank out the rest.
   const n = (icon.n = (icon.n || 0) + 1);
-  t.innerHTML = (ICONS[name] || ICONS.note).replace(/(id="|url\(#)(g[A-Za-z]+)/g, `$1$2_${n}`); // constant markup, never item data
+  t.innerHTML = iconMarkup.createHTML(name, n); // constant markup, never item data
   const svg = t.content.firstElementChild;
   svg.setAttribute("width", size); svg.setAttribute("height", size);
   svg.setAttribute("aria-hidden", "true"); svg.classList.add("ic");
