@@ -1024,7 +1024,22 @@ async function lockNow() {
   finally { lockNow.busy = false; }
 }
 $("lockNow").addEventListener("click", lockNow);
-function bumpIdle() { clearTimeout(bumpIdle.t); bumpIdle.at = Date.now() + AUTO_LOCK_MS; bumpIdle.t = setTimeout(lockNow, AUTO_LOCK_MS); showCountdown(); }
+function bumpIdle() {
+  clearTimeout(bumpIdle.t); bumpIdle.at = Date.now() + AUTO_LOCK_MS; bumpIdle.t = setTimeout(lockNow, AUTO_LOCK_MS); showCountdown();
+  stillHere(false);
+}
+// Rust keeps its own, slightly later deadline and locks by itself if this page's timers stop (a background phone
+// app, a hung page). The page tells it the user is still there, at most every 10 s, and when the app is hidden.
+function stillHere(hidden) {
+  const now = Date.now();
+  if (!hidden && now - (stillHere.last || 0) < 10000) return;
+  stillHere.last = hidden ? 0 : now;
+  invoke("still_here", { hidden }).catch(() => {});
+}
+T.event.listen("vault-locked", async () => {
+  if ($("vaultScreen").classList.contains("hidden")) return;
+  clearTimeout(bumpIdle.t); clearTimeout(lockNow.hidden); lockNow.hiddenAt = 0; closeModal(); await showLock();
+});
 // The status bar counts down to the auto-lock.
 function showCountdown() {
   if ($("vaultScreen").classList.contains("hidden")) return;
@@ -1042,9 +1057,13 @@ setInterval(() => {
 for (const ev of ["pointerdown", "keydown", "wheel", "touchstart"]) document.addEventListener(ev, () => { if (!$("vaultScreen").classList.contains("hidden")) bumpIdle(); }, { passive: true });
 document.addEventListener("visibilitychange", () => {
   clearTimeout(lockNow.hidden); lockNow.hiddenAt = 0;
-  if (document.hidden && !$("vaultScreen").classList.contains("hidden")) {
+  if ($("vaultScreen").classList.contains("hidden")) return;
+  if (document.hidden) {
     lockNow.hiddenAt = Date.now() + HIDDEN_LOCK_MS;
     lockNow.hidden = setTimeout(lockNow, HIDDEN_LOCK_MS);
+    stillHere(true);
+  } else {
+    stillHere.last = 0; stillHere(false);
   }
 });
 

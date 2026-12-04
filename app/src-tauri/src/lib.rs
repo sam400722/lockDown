@@ -23,7 +23,7 @@ use lockdown_core::{
 use lockdown_core::{check_words, key_file_to_words, split_words, words_to_key_file, WordsCheck};
 use serde::{Deserialize, Serialize};
 use secure::{Bitmap, InputState, Inputs};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use zeroize::Zeroizing;
 
 const CLIPBOARD_CLEAR_SECS: u64 = 30;
@@ -44,6 +44,60 @@ struct AppState {
     /// Until when the master password counts as just typed, for what hands out the key file (a copy, or its
     /// recovery words): set by [`confirm_master_password`] and briefly by creating a vault, cleared on lock.
     confirmed_until: Mutex<Option<std::time::Instant>>,
+    /// When Rust locks the vault by itself if the page hasn't said the user is still there ([`still_here`]).
+    lock_at: Mutex<Option<Deadline>>,
+}
+
+/// The page locks after 5 minutes idle or 1 minute in the background, but its timers can stop (Android pauses a
+/// background app's page; a hung page runs nothing), so Rust keeps its own deadline a little later than the page's
+/// and locks by itself when it passes. Both clocks are kept: the monotonic one ignores clock changes, the wall one
+/// keeps counting while the computer sleeps (Linux's monotonic clock doesn't).
+const IDLE_SECS: u64 = 5 * 60;
+const HIDDEN_SECS: u64 = 60;
+const BACKSTOP_SLACK_SECS: u64 = 15;
+
+#[derive(Clone, Copy)]
+struct Deadline {
+    mono: std::time::Instant,
+    wall: std::time::SystemTime,
+}
+
+impl Deadline {
+    fn after(secs: u64) -> Self {
+        let d = std::time::Duration::from_secs(secs + BACKSTOP_SLACK_SECS);
+        Deadline { mono: std::time::Instant::now() + d, wall: std::time::SystemTime::now() + d }
+    }
+    fn passed(&self) -> bool {
+        std::time::Instant::now() >= self.mono || std::time::SystemTime::now() >= self.wall
+    }
+}
+
+fn set_lock_at(s: &AppState, secs: u64) {
+    if let Ok(mut l) = s.lock_at.lock() {
+        *l = Some(Deadline::after(secs));
+    }
+}
+
+/// The page says the user is still there (typed, clicked; at most every few seconds), or that the app went to the
+/// background (`hidden`), which shortens the deadline to a minute.
+#[tauri::command]
+fn still_here(s: State<AppState>, hidden: bool) {
+    if s.vault.lock().map(|g| g.is_some()).unwrap_or(false) {
+        set_lock_at(&s, if hidden { HIDDEN_SECS } else { IDLE_SECS });
+    }
+}
+
+/// Every few seconds: locks the vault if its deadline passed, and tells the page so it shows the lock screen.
+fn watch_idle(app: AppHandle) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        let s = app.state::<AppState>();
+        let due = s.lock_at.lock().map(|l| l.map(|d| d.passed()).unwrap_or(false)).unwrap_or(false);
+        if due && s.vault.lock().map(|g| g.is_some()).unwrap_or(false) {
+            lock_now(&app, &s);
+            let _ = app.emit("vault-locked", ());
+        }
+    });
 }
 
 /// How long a typed master password lets the key file be shown or copied.
@@ -523,6 +577,7 @@ async fn create_vault(app: AppHandle, password_slot: String, key_file_path: Stri
         save(s, &mut v)?;
         keep_key_file(app, s, &key_file_path, &kf)?;
         *s.vault.lock().map_err(err)? = Some(v);
+        set_lock_at(&s, IDLE_SECS);
         // The password was typed seconds ago: the key file copy and recovery words offered next don't ask again.
         grant_confirmed(s, 120)?;
         Ok(())
@@ -619,6 +674,7 @@ async fn unlock(app: AppHandle, password_slot: String, key_file_path: String) ->
         }
         keep_key_file(app, s, &key_file_path, &kf)?;
         *s.vault.lock().map_err(err)? = Some(v);
+        set_lock_at(&s, IDLE_SECS);
         Ok(notice)
     })
     .await
@@ -649,6 +705,7 @@ async fn upgrade_vault(app: AppHandle, password_slot: String, key_file_path: Str
         }
         keep_key_file(app, s, &key_file_path, &kf)?;
         *s.vault.lock().map_err(err)? = Some(v);
+        set_lock_at(&s, IDLE_SECS);
         grant_confirmed(s, 120)?;
         Ok(notice)
     })
@@ -768,7 +825,14 @@ fn restore_key_file(app: AppHandle, s: State<AppState>, words_slot: String, key_
 /// in the last 30 seconds is cleared from the clipboard now rather than when its timer runs out.
 #[tauri::command]
 fn lock(app: AppHandle, s: State<AppState>) {
-    secure::clear_copied_now(&app);
+    lock_now(&app, &s);
+}
+
+fn lock_now(app: &AppHandle, s: &AppState) {
+    secure::clear_copied_now(app);
+    if let Ok(mut l) = s.lock_at.lock() {
+        *l = None;
+    }
     if let Ok(mut g) = s.vault.lock() {
         *g = None;
     }
@@ -1227,10 +1291,13 @@ pub fn run() {
                 key_path: Mutex::new(None),
                 inputs: Inputs::default(),
                 confirmed_until: Mutex::new(None),
+                lock_at: Mutex::new(None),
             });
+            watch_idle(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            still_here,
             status,
             create_vault,
             unlock,
@@ -1306,8 +1373,21 @@ mod tests {
             key_path: Mutex::new(Some(key.clone())),
             inputs: Inputs::default(),
             confirmed_until: Mutex::new(None),
+            lock_at: Mutex::new(None),
         };
         (s, key)
+    }
+
+    #[test]
+    fn idle_deadline_passes_on_either_clock() {
+        let d = Deadline::after(60);
+        assert!(!d.passed());
+        // The wall clock moved past it (the computer slept), the monotonic one didn't.
+        let slept = Deadline { mono: d.mono, wall: std::time::SystemTime::now() - std::time::Duration::from_secs(1) };
+        assert!(slept.passed());
+        // The monotonic one passed, the wall clock was set back.
+        let set_back = Deadline { mono: std::time::Instant::now(), wall: d.wall };
+        assert!(set_back.passed());
     }
 
     #[test]

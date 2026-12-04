@@ -83,7 +83,9 @@ comes with Windows 10/11. Double-click `run.bat`, or from a terminal `run.bat` (
 - **Passwords and keys are encrypted in memory while unlocked** (Windows `CryptProtectMemory`, key held by the OS)
   and decrypted one at a time, only while used.
 - **Copying** goes straight from Rust to the clipboard, marked so Windows keeps it out of clipboard history and
-  cloud sync, and is cleared after 30 s. Auto-lock after 5 min idle or 1 min in the background.
+  cloud sync, and is cleared after 30 s, or at once when the vault locks or the app closes. Auto-lock after 5 min
+  idle or 1 min in the background, kept by Rust too, so it still happens if the page's timers stop (a phone app in
+  the background, a hung page).
 - **Other programs can't read lockDown's memory or inject code into it** (they can only see it running and end it),
   DLLs aren't loaded from the current folder, and the window is **hidden from screenshots and screen sharing**
   (Tools > "Allow screenshots" to turn that off). An administrator can still get past the first.
