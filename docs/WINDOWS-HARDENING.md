@@ -30,3 +30,5 @@ From earlier passes, still in place: lockDown's own access list, no DLLs from th
 - **Old copies of the vault** in Volume Shadow Copies, File History or backups still open with the password and key file that were current when they were made. Changing the password doesn't reach them.
 - **No dynamic code policy** (`ProcessDynamicCodePolicy`): not tried with WebView2's loader yet.
 - **File dialogs:** with signed-DLLs-only on, third-party shell extensions (some cloud-drive or archive add-ons) won't appear in lockDown's Open and Save dialogs. Microsoft's own, OneDrive included, still load. This hasn't been tried with a real third-party extension.
+
+**Later:** the audit of 5 December 2026 ([AUDIT-2026-12-05.md](AUDIT-2026-12-05.md)) added thread access lists, System32-only DLL loading for the exe, and WebView2 private mode.

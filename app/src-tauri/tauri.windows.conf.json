@@ -4,5 +4,20 @@
       "../../scripts/check-update.ps1": "check-update.ps1",
       "../../scripts/verify-download.cmd": "verify-download.cmd"
     }
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "lockDown",
+        "width": 1000,
+        "height": 700,
+        "minWidth": 360,
+        "minHeight": 520,
+        "decorations": false,
+        "shadow": true,
+        "center": true,
+        "incognito": true
+      }
+    ]
   }
 }

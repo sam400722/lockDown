@@ -185,9 +185,19 @@ const MAX_SMALL_FILE: u64 = 1 << 20;
 /// Reads a file only if it's an ordinary file of at most `max` bytes. Key files are looked for on every drive
 /// plugged in, so whatever is there is untrusted: a pipe or device named `*.ldkey` would block a plain read forever,
 /// and a huge file would fill memory.
+///
+/// The checks are made on the file once it's open, not on its name beforehand: between a check by name and the
+/// open, whoever controls the drive could swap the file for a pipe or a link to something else.
 fn read_capped(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
     use std::io::{Error, ErrorKind, Read as _};
-    let meta = std::fs::metadata(path)?;
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    // Linux and Android: opening a pipe nobody writes to would itself wait forever; O_NONBLOCK returns at once
+    // (and changes nothing for an ordinary file).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut o, libc::O_NONBLOCK);
+    let file = o.open(path)?;
+    let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(Error::new(ErrorKind::InvalidInput, "not an ordinary file"));
     }
@@ -195,7 +205,7 @@ fn read_capped(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
         return Err(Error::new(ErrorKind::InvalidData, "file too big"));
     }
     let mut out = Vec::with_capacity(meta.len() as usize);
-    std::fs::File::open(path)?.take(max + 1).read_to_end(&mut out)?;
+    file.take(max + 1).read_to_end(&mut out)?;
     if out.len() as u64 > max {
         return Err(Error::new(ErrorKind::InvalidData, "file too big"));
     }
@@ -777,13 +787,15 @@ async fn unlock(app: AppHandle, password_slot: String, key_file_path: String) ->
 async fn upgrade_vault(app: AppHandle, password_slot: String, key_file_path: String) -> Res<Option<String>> {
     blocking(app, move |s, app| {
         let password = s.inputs.take(&password_slot)?;
+        check_wait(&s.dir)?;
         let bytes = read_vault(&s.path)?;
         if file_version(&bytes).map_err(err)? != 1 {
             return Err("this vault doesn't need upgrading".into());
         }
         let kf = new_key_file();
-        // Opening checks the password before anything is written.
-        let mut v = Vault::open(&bytes, password.as_bytes(), &kf, kdf()).map_err(err)?;
+        // Opening checks the password before anything is written. A wrong one counts like a wrong unlock.
+        let mut v = Vault::open(&bytes, password.as_bytes(), &kf, kdf()).map_err(|e| note_wrong_try(&s.dir, err(e)))?;
+        note_right_try(&s.dir);
         // A v0.1 vault has no key file yet, so only the records on this PC can be checked.
         let notice = check_rollback(&seen_files(s, None), &v)?;
         store_new_key_file(app, s, &key_file_path, &kf)?;
@@ -959,9 +971,13 @@ async fn confirm_master_password(app: AppHandle, password_slot: String) -> Res<(
 async fn change_password(app: AppHandle, current_slot: String, new_slot: String) -> Res<()> {
     blocking(app, move |s, _app| {
         let (current, new) = (s.inputs.take(&current_slot)?, s.inputs.take(&new_slot)?);
+        // Guessing the master password here, at an unlocked vault, is slowed like guessing it at the lock screen.
+        check_wait(&s.dir)?;
         let bytes = read_vault(&s.path)?;
         with_vault(s, |v| {
-            Vault::open(&bytes, current.as_bytes(), &v.key_file(), kdf()).map_err(|_| "the current password is wrong".to_string())?;
+            Vault::open(&bytes, current.as_bytes(), &v.key_file(), kdf())
+                .map_err(|_| note_wrong_try(&s.dir, "the current password is wrong".to_string()))?;
+            note_right_try(&s.dir);
             v.change_password(new.as_bytes(), kdf()).map_err(err)?;
             save_replacing_backup(s, v)
         })
@@ -1306,13 +1322,36 @@ fn navigation_guard<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
 }
 
 /// lockDown's own page: `tauri://localhost` (Linux, macOS), `http(s)://tauri.localhost` (Windows, Android), and in
-/// debug builds the local dev server.
+/// debug builds the local dev server. Each platform accepts only its own form: on Linux `http://tauri.localhost`
+/// isn't lockDown's page but a real web address on this computer (`*.localhost` is the computer itself), which any
+/// program listening on port 80 could answer.
 fn own_page(url: &tauri::Url) -> bool {
+    own_page_on(url, cfg!(any(windows, target_os = "android")))
+}
+
+fn own_page_on(url: &tauri::Url, http_host: bool) -> bool {
     let host = url.host_str().unwrap_or("");
+    // No port, no user name: `http://tauri.localhost:8080` and `http://x@tauri.localhost` aren't the page either.
+    let plain = url.port().is_none() && url.username().is_empty() && url.password().is_none();
     match url.scheme() {
-        "tauri" => host == "localhost",
-        "http" | "https" => host == "tauri.localhost" || (cfg!(debug_assertions) && matches!(host, "localhost" | "127.0.0.1")),
+        "tauri" => !http_host && host == "localhost" && plain,
+        "http" | "https" => {
+            (http_host && host == "tauri.localhost" && plain) || (cfg!(debug_assertions) && matches!(host, "localhost" | "127.0.0.1"))
+        }
         _ => false,
+    }
+}
+
+/// Windows: the page runs in WebView2's private mode (`incognito` in tauri.windows.conf.json), which keeps nothing
+/// on disk between runs. That matters because WebView2 otherwise saves the compiled form of lockDown's own script
+/// (`Code Cache`) in a folder any program running as the user can write to, and loads it back next start without
+/// checking it against the script: a changed one would run in the page, with the page's access to the vault's
+/// commands. Versions up to 0.4.1 left such a profile behind; this removes it (best effort) so nothing stale stays.
+#[cfg(windows)]
+fn drop_stale_web_profile() {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let profile = PathBuf::from(local).join("com.sam.lockdown").join("EBWebView").join("Default");
+        let _ = std::fs::remove_dir_all(profile);
     }
 }
 
@@ -1339,6 +1378,8 @@ pub fn run() {
         let _ = INJECTED.set(true);
     }
     harden::safe_dll_search();
+    #[cfg(windows)]
+    drop_stale_web_profile();
     #[cfg(windows)]
     for failed in harden::mitigations() {
         eprintln!("lockDown: process mitigation not available: {failed}");
@@ -1615,13 +1656,50 @@ mod tests {
 
     #[test]
     fn only_our_own_page_can_load() {
-        for ok in ["tauri://localhost/", "tauri://localhost/index.html", "http://tauri.localhost/", "https://tauri.localhost/x"] {
-            assert!(own_page(&tauri::Url::parse(ok).unwrap()), "{ok}");
+        let page = |u: &str, http_host: bool| own_page_on(&tauri::Url::parse(u).unwrap(), http_host);
+        // Windows and Android: http(s)://tauri.localhost. Linux: tauri://localhost. Neither accepts the other's.
+        for ok in ["http://tauri.localhost/", "https://tauri.localhost/x"] {
+            assert!(page(ok, true), "{ok}");
+            assert!(!page(ok, false), "{ok} isn't the page on Linux");
+        }
+        for ok in ["tauri://localhost/", "tauri://localhost/index.html"] {
+            assert!(page(ok, false), "{ok}");
+            assert!(!page(ok, true), "{ok} isn't the page on Windows");
         }
         for bad in ["https://evil.example/", "http://tauri.localhost.evil.example/", "tauri://evil/", "file:///etc/passwd",
-            "data:text/html,<script>", "javascript:alert(1)", "https://localhost.evil.example/"] {
-            assert!(!own_page(&tauri::Url::parse(bad).unwrap()), "{bad}");
+            "data:text/html,<script>", "javascript:alert(1)", "https://localhost.evil.example/", "http://tauri.localhost:8080/",
+            "http://user@tauri.localhost/", "http://user:pw@tauri.localhost/", "tauri://localhost:1/"] {
+            assert!(!page(bad, true) && !page(bad, false), "{bad}");
         }
+    }
+
+    /// A password file is read only if what was opened is an ordinary file of the right size.
+    #[test]
+    fn capped_reads_refuse_folders_and_big_files() {
+        let d = temp_dir("capped");
+        let f = d.join("a.ldkey");
+        std::fs::write(&f, [7u8; 100]).unwrap();
+        assert_eq!(read_capped(&f, 100).unwrap().len(), 100);
+        assert!(read_capped(&f, 99).is_err(), "over the cap");
+        assert!(read_capped(&d, 100).is_err(), "a folder");
+        assert!(read_capped(&d.join("missing"), 100).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Wrong guesses at "change master password" count like wrong unlocks: after three, each waits.
+    #[test]
+    fn wrong_tries_are_counted_and_then_wait() {
+        let d = temp_dir("tries");
+        assert!(check_wait(&d).is_ok());
+        for _ in 0..FREE_TRIES - 1 {
+            note_wrong_try(&d, "wrong".into());
+            assert!(check_wait(&d).is_ok());
+        }
+        assert!(note_wrong_try(&d, "wrong".into()).contains("wait"));
+        assert!(check_wait(&d).is_err(), "the next try has to wait");
+        note_right_try(&d);
+        assert!(check_wait(&d).is_ok());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[cfg(unix)]

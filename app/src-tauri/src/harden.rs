@@ -68,7 +68,17 @@ pub mod linux_start {
     //! - `WEBKIT_INJECTED_BUNDLE_PATH`, `WEBKIT_EXEC_PATH`: run a different web process or load a bundle into it;
     //! - `GTK_MODULES`, `GTK3_MODULES`, `GTK_PATH`, `GIO_EXTRA_MODULES`, `GIO_MODULE_DIR`, the GStreamer plugin
     //!   paths and the gdk-pixbuf loader paths: libraries GTK, GIO, GStreamer and gdk-pixbuf load at start;
-    //! - `LD_PRELOAD`, `LD_AUDIT`, `LD_LIBRARY_PATH`: libraries the system loader puts into the process.
+    //! - `LD_PRELOAD`, `LD_AUDIT`, `LD_LIBRARY_PATH`: libraries the system loader puts into the process;
+    //! - `GTK_IM_MODULE_FILE`, `GTK_EXE_PREFIX`: where GTK finds its input-method and other modules;
+    //! - `GCONV_PATH`: where the C library finds character-set converters, which are libraries too;
+    //! - the graphics and video driver paths (Mesa, GLVND, Vulkan, VA-API, VDPAU) and PipeWire's module paths:
+    //!   drivers are libraries loaded into lockDown and its web process;
+    //! - `GTK_DEBUG`: `interactive` opens GTK's inspector on the window;
+    //! - anything starting `JSC_`: JavaScriptCore's own options, which can switch on its testing hooks.
+    //!
+    //! Driver and module paths are needed on some systems (NixOS, some NVIDIA set-ups), so those are kept when
+    //! every entry is in a folder only root can write to ([`SYSTEM_FOLDERS`]) and dropped when one points anywhere a
+    //! program running as the user could have put a file.
     //!
     //! The loader variables act before `main` runs, so dropping them isn't enough: lockDown starts itself again
     //! without them (`exec`), and if a preloaded library is still mapped after that (one that hooked `exec` to stay),
@@ -95,7 +105,40 @@ pub mod linux_start {
         "GIO_EXTRA_MODULES",
         "LD_PRELOAD",
         "LD_AUDIT",
+        "GTK_DEBUG",
     ];
+
+    /// Dropped whatever their value, by the start of their name.
+    pub const ALWAYS_PREFIXES: &[&str] = &["JSC_"];
+
+    /// Dropped unless every entry is inside the AppImage or in a folder only root can write to.
+    pub const SYSTEM_PATHS: &[&str] = &[
+        "GTK_IM_MODULE_FILE",
+        "GTK_EXE_PREFIX",
+        "GCONV_PATH",
+        "LIBGL_DRIVERS_PATH",
+        "LIBGL_DRIVERS_DIR",
+        "GBM_BACKENDS_PATH",
+        "__EGL_VENDOR_LIBRARY_DIRS",
+        "__EGL_VENDOR_LIBRARY_FILENAMES",
+        "VK_ICD_FILENAMES",
+        "VK_DRIVER_FILES",
+        "VK_ADD_DRIVER_FILES",
+        "VK_LAYER_PATH",
+        "VK_ADD_LAYER_PATH",
+        "VK_IMPLICIT_LAYER_PATH",
+        "VK_ADD_IMPLICIT_LAYER_PATH",
+        "LIBVA_DRIVERS_PATH",
+        "VDPAU_DRIVER_PATH",
+        "GST_REGISTRY",
+        "GST_REGISTRY_1_0",
+        "PIPEWIRE_MODULE_DIR",
+        "SPA_PLUGIN_DIR",
+    ];
+
+    /// Folders only root can write to on an ordinary system (the last ones are NixOS's and Guix's).
+    pub const SYSTEM_FOLDERS: &[&str] =
+        &["/usr", "/lib", "/lib64", "/lib32", "/etc", "/opt", "/nix/store", "/run/opengl-driver", "/run/current-system", "/gnu/store"];
 
     /// Dropped unless every folder in them is inside the AppImage lockDown runs from.
     pub const PATHS: &[&str] = &[
@@ -139,6 +182,12 @@ pub mod linux_start {
             })
     }
 
+    /// Whether every entry of a `:`-separated path list is in one of [`SYSTEM_FOLDERS`].
+    fn in_system_folders(value: &str) -> bool {
+        let mut entries = value.split(':').filter(|e| !e.is_empty()).peekable();
+        entries.peek().is_some() && entries.all(|e| SYSTEM_FOLDERS.iter().any(|f| inside(e, Path::new(f))))
+    }
+
     /// What to do with the environment `vars`, for a program at `exe` (`APPDIR` taken from `vars`).
     pub fn plan(vars: &[(String, String)], exe: &Path) -> Plan {
         let get = |k: &str| vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
@@ -147,10 +196,12 @@ pub mod linux_start {
         let mut out = Plan::default();
         for (name, value) in vars {
             let n = name.as_str();
-            let bad = if ALWAYS.contains(&n) {
+            let bad = if ALWAYS.contains(&n) || ALWAYS_PREFIXES.iter().any(|p| n.starts_with(p)) {
                 true
             } else if PATHS.contains(&n) {
                 !appdir.is_some_and(|d| inside(value, d))
+            } else if SYSTEM_PATHS.contains(&n) {
+                !(appdir.is_some_and(|d| inside(value, d)) || in_system_folders(value))
             } else {
                 false
             };
@@ -248,14 +299,15 @@ mod imp {
     use windows_sys::Win32::Foundation::{FILETIME, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{SetSearchPathMode, FILE_ALL_ACCESS, READ_CONTROL, WRITE_DAC};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, Thread32First, Thread32Next, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD, THREADENTRY32,
     };
     use windows_sys::Win32::System::ErrorReporting::{WerSetFlags, WER_FAULT_REPORTING_FLAG_NOHEAP};
-    use windows_sys::Win32::System::LibraryLoader::{SetDefaultDllDirectories, SetDllDirectoryW, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS};
+    use windows_sys::Win32::System::LibraryLoader::{SetDefaultDllDirectories, SetDllDirectoryW, LOAD_LIBRARY_SEARCH_SYSTEM32};
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, OpenProcess, OpenProcessToken, ProcessExtensionPointDisablePolicy,
-        ProcessImageLoadPolicy, ProcessSignaturePolicy, SetProcessMitigationPolicy, PROCESS_QUERY_LIMITED_INFORMATION,
-        PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        GetCurrentProcess, GetCurrentProcessId, GetProcessIdOfThread, GetProcessTimes, OpenProcess, OpenProcessToken, OpenThread,
+        ProcessExtensionPointDisablePolicy, ProcessImageLoadPolicy, ProcessSignaturePolicy, SetProcessMitigationPolicy,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, THREAD_QUERY_LIMITED_INFORMATION,
     };
     use windows_sys::Win32::System::WindowsProgramming::BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE;
     use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
@@ -264,6 +316,14 @@ mod imp {
     /// Windows gives to "protected" processes. Everything not granted is denied, PROCESS_VM_READ, PROCESS_VM_WRITE,
     /// PROCESS_CREATE_THREAD, PROCESS_DUP_HANDLE and WRITE_DAC among them.
     pub const USER_RIGHTS: u32 = PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE;
+
+    /// The same for each of its threads: see that it exists and wait for it. A thread has an access list of its
+    /// own, which the process's doesn't cover: left as Windows makes it, any program running as the user can open a
+    /// thread of a process it can't open, stop it, and point it at other code by rewriting its registers
+    /// (THREAD_SET_CONTEXT, or queueing an APC), which gets code running inside lockDown without ever touching its
+    /// memory from outside. So THREAD_SET_CONTEXT, THREAD_GET_CONTEXT, THREAD_SUSPEND_RESUME, THREAD_TERMINATE and
+    /// the rest are denied.
+    pub const USER_THREAD_RIGHTS: u32 = PROCESS_SYNCHRONIZE | THREAD_QUERY_LIMITED_INFORMATION;
 
     /// Our token's TOKEN_USER (u64 storage keeps it aligned); the user's SID is `user_sid(&buf)`.
     pub fn token_user() -> Result<Vec<u64>, String> {
@@ -320,11 +380,12 @@ mod imp {
     }
 
     pub fn protect_process() -> Result<(), String> {
-        protect(unsafe { GetCurrentProcess() })
+        protect(unsafe { GetCurrentProcess() }, USER_RIGHTS)
     }
 
-    /// Gives a process (ours, or one of the WebView2 processes we started) the access list described at the top.
-    fn protect(process: HANDLE) -> Result<(), String> {
+    /// Gives a process or thread (ours, or one of the WebView2 processes we started) the access list described at
+    /// the top: the user gets `rights` and nothing else.
+    fn protect(process: HANDLE, rights: u32) -> Result<(), String> {
         unsafe {
             // The user's SID, from our own token.
             let tu = token_user()?;
@@ -346,7 +407,7 @@ mod imp {
             let mut acl = vec![0u32; size as usize / 4];
             let pacl = acl.as_mut_ptr() as *mut ACL;
             if InitializeAcl(pacl, size, ACL_REVISION) == 0
-                || AddAccessAllowedAce(pacl, ACL_REVISION, USER_RIGHTS, user_sid) == 0
+                || AddAccessAllowedAce(pacl, ACL_REVISION, rights, user_sid) == 0
                 || AddAccessAllowedAce(pacl, ACL_REVISION, READ_CONTROL, owner_sid) == 0
             {
                 return Err("can't build the access list".into());
@@ -372,9 +433,11 @@ mod imp {
             // An empty string takes the current folder out of the DLL search order.
             SetDllDirectoryW([0u16].as_ptr());
             SetSearchPathMode(BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE);
-            // DLLs loaded by name come only from the app's folder and System32: not from the folders in PATH, which
-            // programs running as the user can often write to (a planted DLL named like one Windows looks for).
-            SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+            // DLLs loaded by name come only from System32: not from the folders in PATH, which programs running as
+            // the user can often write to, and not from lockDown's own folder either (a planted DLL named like one
+            // Windows looks for). lockDown is one exe and ships no DLLs. The DLLs the exe itself names are held to
+            // System32 by the linker flag in build.rs, since they load before this line runs.
+            SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
         }
     }
 
@@ -437,12 +500,20 @@ mod imp {
     /// A thread gives each new one the same access list as soon as it appears (Chromium starts more as it goes).
     /// They keep the handles they got when they were made, so WebView2 itself still works; other programs
     /// running as the user, crash handlers included, can no longer read them.
+    ///
+    /// The same thread gives every thread of lockDown and of those processes its own access list
+    /// ([`USER_THREAD_RIGHTS`]), again as they appear.
     pub fn protect_children() {
+        protect_threads(&[unsafe { GetCurrentProcessId() }]); // the threads there are now, before anything else runs
         std::thread::spawn(|| {
             let me = unsafe { GetCurrentProcessId() };
             let mut done: std::collections::HashSet<(u32, u64)> = Default::default();
             loop {
-                for (pid, created) in descendants(me) {
+                let family = descendants(me);
+                let mut pids: Vec<u32> = family.iter().map(|&(pid, _)| pid).collect();
+                pids.push(me);
+                done.retain(|(pid, _)| pids.contains(pid));
+                for (pid, created) in family {
                     if done.contains(&(pid, created)) {
                         continue;
                     }
@@ -452,15 +523,53 @@ mod imp {
                             continue; // gone already, or not ours to change
                         }
                         // Same process as listed (a PID can be reused): check its start time.
-                        if start_time(h) == Some(created) && protect(h).is_ok() {
+                        if start_time(h) == Some(created) && protect(h, USER_RIGHTS).is_ok() {
                             done.insert((pid, created));
                         }
                         CloseHandle(h);
                     }
                 }
+                protect_threads(&pids);
                 std::thread::sleep(std::time::Duration::from_millis(250));
             }
         });
+    }
+
+    /// Gives every thread of the processes `pids` the thread access list. No list of the ones already done is
+    /// kept: a thread that has it can no longer be opened to change its access list (the owner keeps READ_CONTROL
+    /// only), so opening fails at once and it's skipped; a new thread, even one that got an old one's ID, opens.
+    pub fn protect_threads(pids: &[u32]) {
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snap == INVALID_HANDLE_VALUE {
+                return;
+            }
+            let mut e: THREADENTRY32 = std::mem::zeroed();
+            e.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+            let mut threads = vec![];
+            if Thread32First(snap, &mut e) != 0 {
+                loop {
+                    if pids.contains(&e.th32OwnerProcessID) {
+                        threads.push((e.th32ThreadID, e.th32OwnerProcessID));
+                    }
+                    if Thread32Next(snap, &mut e) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+            for (tid, pid) in threads {
+                let h = OpenThread(WRITE_DAC | READ_CONTROL | THREAD_QUERY_LIMITED_INFORMATION, 0, tid);
+                if h.is_null() {
+                    continue; // done already, gone, or not ours to change
+                }
+                // Still the thread that was listed (an ID can be reused, by another program's thread too).
+                if GetProcessIdOfThread(h) == pid {
+                    let _ = protect(h, USER_THREAD_RIGHTS);
+                }
+                CloseHandle(h);
+            }
+        }
     }
 
     fn start_time(h: HANDLE) -> Option<u64> {
@@ -536,6 +645,12 @@ mod imp {
         if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong, 0, 0, 0) } != 0 {
             return Err(format!("prctl(PR_SET_DUMPABLE): {}", std::io::Error::last_os_error()));
         }
+        // No core files, for the processes lockDown starts as well: the limit is inherited, where PR_SET_DUMPABLE
+        // isn't. The web process holds the page (titles, usernames, notes), and a crash would otherwise write all of
+        // its memory to disk. Best effort: a system that pipes crashes to a collector can ignore the limit.
+        let none = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: setrlimit reads the struct it's given and touches nothing else.
+        unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) };
         Ok(())
     }
     pub fn safe_dll_search() {}
@@ -635,6 +750,51 @@ mod tests {
         let _ = child.wait();
     }
 
+    /// A thread has its own access list: without it, a program shut out of the process could still open one of its
+    /// threads and rewrite its registers to run code inside lockDown.
+    #[test]
+    fn other_programs_cant_take_over_a_thread() {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThreadId, OpenThread, THREAD_GET_CONTEXT, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_CONTEXT,
+            THREAD_SUSPEND_RESUME, THREAD_TERMINATE,
+        };
+        let can_open_thread = |tid: u32, rights: u32| unsafe {
+            let h = OpenThread(rights, 0, tid);
+            if h.is_null() {
+                return false;
+            }
+            CloseHandle(h);
+            true
+        };
+        let me = unsafe { GetCurrentProcessId() };
+        // A thread that is there before the sweep, and this one.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            tx.send(unsafe { GetCurrentThreadId() }).unwrap();
+            let _ = stopped.recv();
+        });
+        let other = rx.recv().unwrap();
+        let mine = unsafe { GetCurrentThreadId() };
+        assert!(can_open_thread(other, THREAD_SET_CONTEXT), "before hardening, a thread can be taken over (else this test proves nothing)");
+        super::imp::protect_threads(&[me]);
+        for tid in [mine, other] {
+            for (name, r) in [
+                ("rewrite its registers", THREAD_SET_CONTEXT),
+                ("read its registers", THREAD_GET_CONTEXT),
+                ("stop it", THREAD_SUSPEND_RESUME),
+                ("end it", THREAD_TERMINATE),
+                ("rewrite the access list", WRITE_DAC),
+            ] {
+                assert!(!can_open_thread(tid, r), "another program could still {name}");
+            }
+            assert!(can_open_thread(tid, THREAD_QUERY_LIMITED_INFORMATION), "seeing that it exists still works");
+        }
+        // Its own code is unaffected: the thread still runs and ends normally.
+        stop.send(()).unwrap();
+        worker.join().unwrap();
+    }
+
     /// The variables that would let another program open a DevTools port into the page, or swap WebView2's browser.
     #[test]
     fn webview2_overrides_are_dropped() {
@@ -717,6 +877,53 @@ mod linux_start_tests {
         );
         assert_eq!(p.drop, ["WEBKIT_INSPECTOR_SERVER", "GTK_MODULES", "WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS", "GST_PLUGIN_PATH"]);
         assert!(!p.restart, "none of these needs a fresh start");
+    }
+
+    #[test]
+    fn driver_and_module_paths_stay_only_from_root_owned_folders() {
+        let exe = Path::new("/usr/bin/lockdown");
+        let kept = plan(
+            &vars(&[
+                ("LIBGL_DRIVERS_PATH", "/run/opengl-driver/lib/dri"),
+                ("__EGL_VENDOR_LIBRARY_FILENAMES", "/usr/share/glvnd/egl_vendor.d/10_nvidia.json"),
+                ("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/a.json:/etc/vulkan/icd.d/b.json"),
+                ("GTK_IM_MODULE_FILE", "/nix/store/abc-gtk/etc/gtk-3.0/immodules.cache"),
+            ]),
+            exe,
+        );
+        assert_eq!(kept, Default::default(), "paths only root can write to are left alone");
+        let dropped = plan(
+            &vars(&[
+                ("LIBGL_DRIVERS_PATH", "/home/u/.cache/dri"),
+                ("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/a.json:/tmp/evil.json"),
+                ("GCONV_PATH", "/tmp/gconv"),
+                ("GTK_EXE_PREFIX", "/usr/../home/u/gtk"),
+                ("GTK_IM_MODULE_FILE", "relative/immodules.cache"),
+                ("VK_LAYER_PATH", "/usrx/layers"),
+                ("LIBVA_DRIVERS_PATH", ""),
+            ]),
+            exe,
+        );
+        assert_eq!(
+            dropped.drop,
+            ["LIBGL_DRIVERS_PATH", "VK_ICD_FILENAMES", "GCONV_PATH", "GTK_EXE_PREFIX", "GTK_IM_MODULE_FILE", "VK_LAYER_PATH", "LIBVA_DRIVERS_PATH"]
+        );
+        assert!(!dropped.restart, "none of these needs a fresh start");
+        // An AppImage's own copies are fine too.
+        let appimage = plan(
+            &vars(&[("APPDIR", "/tmp/.mount_lockDaB12"), ("GTK_EXE_PREFIX", "/tmp/.mount_lockDaB12/usr")]),
+            Path::new("/tmp/.mount_lockDaB12/usr/bin/lockdown"),
+        );
+        assert_eq!(appimage, Default::default());
+    }
+
+    #[test]
+    fn javascriptcore_options_and_the_gtk_inspector_are_dropped() {
+        let p = plan(
+            &vars(&[("JSC_useDollarVM", "1"), ("JSC_dumpOptions", "2"), ("GTK_DEBUG", "interactive"), ("JSCX", "kept"), ("GTK_THEME", "Adwaita")]),
+            Path::new("/usr/bin/lockdown"),
+        );
+        assert_eq!(p.drop, ["JSC_useDollarVM", "JSC_dumpOptions", "GTK_DEBUG"]);
     }
 
     #[test]

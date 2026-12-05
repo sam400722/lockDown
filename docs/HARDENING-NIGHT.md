@@ -90,3 +90,16 @@ compiled or run on Linux yet**. Please check them there:
 | `LD_PRELOAD` / `LD_AUDIT` / `LD_LIBRARY_PATH` make lockDown start itself again without them | same | `LD_PRELOAD=/usr/lib/libSegFault.so` (or any harmless .so), then check `/proc/<pid>/maps` doesn't list it and `/proc/<pid>/environ` has no `LD_PRELOAD`. A library that hooks `exec` to stay should bring up the red lock-screen warning |
 | Lock-screen warning when Yama `ptrace_scope` is 0 | `linux_start::web_process_readable`, `ptraceWarn` | With `sudo sysctl kernel.yama.ptrace_scope=0` the yellow note shows. With 1 it doesn't. "Don't show this again" works |
 | X11 warning (from earlier today) | `on_x11`, `x11Warn` | Shows in an X11 session and with `GDK_BACKEND=x11` on Wayland. Doesn't show on plain Wayland |
+
+## Follow-up from the 5 December audit: needs testing on Linux
+
+From [AUDIT-2026-12-05.md](AUDIT-2026-12-05.md). Written on Windows; not run on a Linux desktop yet.
+
+| What | Where | How to check on Linux |
+|---|---|---|
+| It builds | `harden.rs`, `lib.rs` | `./run.sh build` |
+| Driver and module paths are dropped unless root-owned | `linux_start::SYSTEM_PATHS` | `LIBGL_DRIVERS_PATH=/tmp/x ./lockdown`: `/proc/<pid>/environ` no longer has it. With `/usr/lib/dri` it stays. The window still draws on your GPU either way |
+| `JSC_*` and `GTK_DEBUG` are dropped | `linux_start::ALWAYS`, `ALWAYS_PREFIXES` | `GTK_DEBUG=interactive ./lockdown`: no inspector window opens |
+| No core file from the web process | `harden.rs` `protect_process` | `grep core /proc/<WebKitWebProcess pid>/limits` shows 0 |
+| The page still loads (address check) | `lib.rs` `own_page` | The lock screen appears as before |
+| Key files on a USB stick are still found | `lib.rs` `read_capped` | Unlock with the key file on a stick |

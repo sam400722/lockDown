@@ -299,8 +299,7 @@ async function showReadersWarn() {
   let r;
   try { r = await invoke("screen_readers"); } catch { return; }
   if (r.shielded || !r.apps.length) return;
-  readersSeen = r.apps.slice().sort().join("
-");
+  readersSeen = r.apps.slice().sort().join(", ");
   if (localStorage.getItem("readersWarnHidden") === readersSeen) return;
   $("readersApps").textContent = r.apps.join(", ");
   $("readersWarn").classList.remove("hidden");

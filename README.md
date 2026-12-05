@@ -102,8 +102,10 @@ That's the same reason as `install-system` on Linux. For you only, it goes in yo
 - **Other programs can't read lockDown's memory or inject code into it** (they can only see it running and end it).
   That covers WebView2's processes too, where the page with your titles, usernames and notes lives. Windows' exploit
   mitigations are on: only Microsoft-signed DLLs load, with no global hooks or AppInit DLLs and nothing from PATH
-  folders or the current folder. Crash reports leave the memory out. Environment variables can't open a DevTools
-  port into the page. An administrator can still get past all this.
+  folders, the current folder or lockDown's own folder. Crash reports leave the memory out. Environment variables
+  can't open a DevTools port into the page. Their threads can't be opened either, so a program can't take one over
+  to run code inside lockDown. The page runs in WebView2's private mode, which keeps nothing on disk for another
+  program to change before the next start. An administrator can still get past all this.
 - The window is **hidden from screenshots and screen sharing** while locked, and while unlocked unless you allow it
   (Security > "Allow screenshots"). That choice is kept inside the encrypted vault, so another program can't switch
   it off by editing a settings file.
@@ -140,12 +142,14 @@ from Windows:
   password included. The lock screen says so whenever lockDown runs there. Use a Wayland session if your desktop
   offers one: Wayland keeps apps from reading each other's keys.
 - *Start-up environment:* release builds drop the variables that would open WebKitGTK's remote inspector into the
-  page, switch off its web sandbox, or load other code through GTK, GIO, GStreamer or gdk-pixbuf (an AppImage keeps
-  its own library paths). If `LD_PRELOAD`, `LD_AUDIT` or `LD_LIBRARY_PATH` is set, lockDown starts itself again
+  page, switch off its web sandbox, or load other code through GTK, GIO, GStreamer, gdk-pixbuf, the C library's
+  converters or a graphics driver path (an AppImage keeps its own library paths, and driver paths in folders only
+  root can write to stay). If `LD_PRELOAD`, `LD_AUDIT` or `LD_LIBRARY_PATH` is set, lockDown starts itself again
   without them. If a preloaded library is still there afterwards, the lock screen warns not to unlock.
 - *The web process* can't be protected by the app on Linux: `PR_SET_DUMPABLE` doesn't carry over to it. Where the
   kernel's Yama `ptrace_scope` is 0 (Fedora, Debian and others), any program running as you can read it, so the lock
-  screen says how to set it to 1. Ubuntu and Arch already use 1.
+  screen says how to set it to 1. Ubuntu and Arch already use 1. Core files are switched off for it, so a crash
+  doesn't write the page to disk.
 - *No screenshot blocking:* X11 lets any program read the screen, so the switch is hidden. On Wayland, screen capture
   already asks you first (a portal), so there's nothing for lockDown to add.
 
