@@ -78,28 +78,43 @@ reports these.
 - Pick which commits go to `main`.
 - `./run.sh sign` on rebuilt 0.4.1 packages, then tell me before a release goes up.
 
-## Follow-up from Windows, 4 December 2026: needs testing on Linux
+## The Windows-written Linux code, tested on Linux (5 December 2026)
 
-These were written on Windows, after the Windows pass ([WINDOWS-HARDENING.md](WINDOWS-HARDENING.md)), to match it.
-The decision logic is covered by unit tests that also run on Windows. The Linux-only parts have **not been
-compiled or run on Linux yet**. Please check them there:
+The Linux parts of the 4 December follow-up and of the 5 December audit ([AUDIT-2026-12-05.md](AUDIT-2026-12-05.md))
+were written on Windows and had never been compiled or run on Linux. They now have been, on Arch (Wayland session,
+WebKitGTK 4.1), with the release build and the built AppImage, in a headless X server and a private headless
+Wayland session. This was done by Claude Fable 5.2.
 
-| What | Where | How to check on Linux |
+| What | Result | How it was checked |
 |---|---|---|
-| Release builds drop the start-up variables: WebKit inspector and sandbox switches, `GTK_MODULES`, GIO, GStreamer and gdk-pixbuf paths. An AppImage keeps paths inside its own mount | `harden.rs` `linux_start::plan` / `scrub_and_restart` | Start a release build with `WEBKIT_INSPECTOR_HTTP_SERVER=127.0.0.1:9222`. Nothing should listen on 9222. Then try the AppImage: it should still start and play no worse than before |
-| `LD_PRELOAD` / `LD_AUDIT` / `LD_LIBRARY_PATH` make lockDown start itself again without them | same | `LD_PRELOAD=/usr/lib/libSegFault.so` (or any harmless .so), then check `/proc/<pid>/maps` doesn't list it and `/proc/<pid>/environ` has no `LD_PRELOAD`. A library that hooks `exec` to stay should bring up the red lock-screen warning |
-| Lock-screen warning when Yama `ptrace_scope` is 0 | `linux_start::web_process_readable`, `ptraceWarn` | With `sudo sysctl kernel.yama.ptrace_scope=0` the yellow note shows. With 1 it doesn't. "Don't show this again" works |
-| X11 warning (from earlier today) | `on_x11`, `x11Warn` | Shows in an X11 session and with `GDK_BACKEND=x11` on Wayland. Doesn't show on plain Wayland |
+| It builds | **Passes** | `./run.sh build` makes the .deb, .rpm and AppImage. All 97 unit tests and the 1,150 Wycheproof cases pass |
+| The page still loads (stricter address check) | **Passes** | Release build and AppImage both show the lock screen. A real unlock with a key file works |
+| Start-up variables are dropped | **Passes** | Started with the WebKit inspector variables, `GTK_MODULES`, `GTK_DEBUG=interactive`, a `JSC_` option, `GTK_PATH`, `GIO_EXTRA_MODULES`, `GCONV_PATH=/tmp/..` and `LIBGL_DRIVERS_PATH=/tmp/..`: none reached the web processes, nothing listened on the inspector ports, no GTK inspector opened |
+| Root-owned driver paths are kept | **Passes** | `LIBVA_DRIVERS_PATH=/usr/lib/dri` stayed. The window drew either way |
+| `LD_PRELOAD` means a fresh start | **Passes** | A harmless preloaded library: gone from every process after the restart, no warning. A hostile one that hooks `exec` to put itself back: the red lock-screen warning shows, and there's no restart loop |
+| No core file from the web process | **Passes** | Core-file limit is 0 in lockDown, the web process and the network process |
+| X11 warning | **Passes** on X11 | Shows with `GDK_BACKEND=x11`. "Don't show this again" hides it and it stays hidden after a restart. On Wayland the release build runs as a pure Wayland client (no `DISPLAY`); the decision itself is covered by the unit test, but the page couldn't be photographed there (no Wayland screenshot tool installed) |
+| The AppImage still starts | **Passes, after a fix** | See below |
+| `check-update.sh` | **Passes** | Older, newer and missing versions; reads `--version` from the real binary; asks GitHub |
+| `verify-download.sh` | **Passes** | 11 cases with a throwaway key, through minisign and through the OpenSSL fallback: genuine (both signature kinds), renamed, changed file, changed comment, wrong key. Both scripts are inside the .deb (`/usr/lib/lockDown/`) |
 
-## Follow-up from the 5 December audit: needs testing on Linux
+### Two bugs this found, both fixed
 
-From [AUDIT-2026-12-05.md](AUDIT-2026-12-05.md). Written on Windows; not run on a Linux desktop yet.
+1. **After the `LD_PRELOAD` restart the process was called `exe`**, not `lockdown` (in `ps`, system monitors and
+   `pkill`), because it restarts through `/proc/self/exe`. It now puts its own name back.
+2. **An AppImage started with any `LD_LIBRARY_PATH` already set lost its own libraries.** The AppImage launcher puts
+   its folders in front of whatever was set before, and the filter dropped the whole variable for one foreign entry.
+   On the test machine it then loaded 175 system libraries and 5 of its own, and only started because WebKitGTK
+   happened to be installed. Lists are now filtered entry by entry: the AppImage's own folders stay, foreign and
+   empty entries go. After the fix: 139 of its own libraries, with or without a foreign `LD_LIBRARY_PATH`.
 
-| What | Where | How to check on Linux |
-|---|---|---|
-| It builds | `harden.rs`, `lib.rs` | `./run.sh build` |
-| Driver and module paths are dropped unless root-owned | `linux_start::SYSTEM_PATHS` | `LIBGL_DRIVERS_PATH=/tmp/x ./lockdown`: `/proc/<pid>/environ` no longer has it. With `/usr/lib/dri` it stays. The window still draws on your GPU either way |
-| `JSC_*` and `GTK_DEBUG` are dropped | `linux_start::ALWAYS`, `ALWAYS_PREFIXES` | `GTK_DEBUG=interactive ./lockdown`: no inspector window opens |
-| No core file from the web process | `harden.rs` `protect_process` | `grep core /proc/<WebKitWebProcess pid>/limits` shows 0 |
-| The page still loads (address check) | `lib.rs` `own_page` | The lock screen appears as before |
-| Key files on a USB stick are still found | `lib.rs` `read_capped` | Unlock with the key file on a stick |
+   The launcher's list also ends in `:`, an empty entry, which the system loader reads as "the current folder". That
+   isn't a hole today (the launcher changes into its own read-only mount first, checked with a planted library),
+   but it's stripped now too.
+
+### Still needs you
+
+- **The `ptrace_scope` note.** This machine has it at 1, where the note correctly doesn't show. Seeing it show needs
+  `sudo sysctl kernel.yama.ptrace_scope=0`, then start lockDown, then set it back to 1.
+- **A key file on a USB stick.** Unlocking with a key file on the disk works; a real stick wasn't plugged in.
+- **The X11 warning on your Wayland desktop.** Open lockDown normally: there should be no yellow X11 note.

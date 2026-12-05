@@ -88,6 +88,14 @@ pub mod linux_start {
     //! when every folder in it is inside the AppImage's own mount (`APPDIR`), and only when lockDown's own program is
     //! in there too, so a made-up `APPDIR` doesn't count.
     //!
+    //! **Lists are filtered entry by entry.** The AppImage launcher puts its own folders in front of whatever
+    //! `LD_LIBRARY_PATH` was already set, and ends the list with `:`. Dropping the whole variable because of a foreign
+    //! entry would take the AppImage's own libraries away with it (it then only starts where the system happens to
+    //! have WebKitGTK). An empty entry, such as that trailing `:`, means "the current folder" to the system loader;
+    //! today the launcher changes into its own read-only mount first, so nothing can be planted there, but that's
+    //! the launcher's detail to change. So the good entries are kept, foreign and empty ones go, and a changed
+    //! `LD_LIBRARY_PATH` means a fresh start with the trimmed one (an AppImage start always has one, for the `:`).
+    //!
     //! Release builds only: debug builds keep them for development tools.
 
     use std::path::Path;
@@ -166,6 +174,8 @@ pub mod linux_start {
     pub struct Plan {
         /// Variables to remove.
         pub drop: Vec<String>,
+        /// Path lists to replace with only their allowed entries.
+        pub set: Vec<(String, String)>,
         /// A loader variable was set: start again without it.
         pub restart: bool,
         /// The libraries `LD_PRELOAD` and `LD_AUDIT` named, to look for after the fresh start.
@@ -196,19 +206,23 @@ pub mod linux_start {
         let mut out = Plan::default();
         for (name, value) in vars {
             let n = name.as_str();
-            let bad = if ALWAYS.contains(&n) || ALWAYS_PREFIXES.iter().any(|p| n.starts_with(p)) {
-                true
-            } else if PATHS.contains(&n) {
-                !appdir.is_some_and(|d| inside(value, d))
-            } else if SYSTEM_PATHS.contains(&n) {
-                !(appdir.is_some_and(|d| inside(value, d)) || in_system_folders(value))
+            let system = SYSTEM_PATHS.contains(&n);
+            if ALWAYS.contains(&n) || ALWAYS_PREFIXES.iter().any(|p| n.starts_with(p)) {
+                out.drop.push(name.clone());
+            } else if PATHS.contains(&n) || system {
+                let allowed = |e: &&str| appdir.is_some_and(|d| inside(e, d)) || (system && in_system_folders(e));
+                let kept: Vec<&str> = value.split(':').filter(allowed).collect();
+                if !kept.is_empty() && kept.len() == value.split(':').count() {
+                    continue; // every entry is fine: left as it is
+                }
+                if kept.is_empty() {
+                    out.drop.push(name.clone());
+                } else {
+                    out.set.push((name.clone(), kept.join(":")));
+                }
             } else {
-                false
-            };
-            if !bad {
                 continue;
             }
-            out.drop.push(name.clone());
             if LOADER.contains(&n) {
                 out.restart = true;
             }
@@ -248,10 +262,22 @@ pub mod linux_start {
             // Safety: called first thing in main, before any other thread exists.
             unsafe { std::env::remove_var(name) };
         }
+        for (name, value) in &p.set {
+            unsafe { std::env::set_var(name, value) };
+        }
         let earlier: Option<Vec<String>> =
             std::env::var(RESTARTED).ok().map(|v| v.split('\n').filter(|s| !s.is_empty()).map(str::to_string).collect());
         if let Some(earlier) = earlier {
             unsafe { std::env::remove_var(RESTARTED) };
+            // Starting from /proc/self/exe names the process "exe" (in ps, system monitors, `pkill`): put the
+            // program's own name back (the kernel keeps 15 bytes).
+            if let Some(name) = exe.file_name().and_then(|n| n.to_str()) {
+                let name = name.strip_suffix(" (deleted)").unwrap_or(name);
+                if let Ok(c) = std::ffi::CString::new(&name.as_bytes()[..name.len().min(15)]) {
+                    // Safety: a valid NUL-terminated string; only this thread exists yet.
+                    unsafe { libc::prctl(libc::PR_SET_NAME, c.as_ptr()) };
+                }
+            }
             // The fresh start: anything that was preloaded should be gone now.
             let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
             return p.restart || still_loaded(&maps, &earlier);
@@ -906,8 +932,9 @@ mod linux_start_tests {
         );
         assert_eq!(
             dropped.drop,
-            ["LIBGL_DRIVERS_PATH", "VK_ICD_FILENAMES", "GCONV_PATH", "GTK_EXE_PREFIX", "GTK_IM_MODULE_FILE", "VK_LAYER_PATH", "LIBVA_DRIVERS_PATH"]
+            ["LIBGL_DRIVERS_PATH", "GCONV_PATH", "GTK_EXE_PREFIX", "GTK_IM_MODULE_FILE", "VK_LAYER_PATH", "LIBVA_DRIVERS_PATH"]
         );
+        assert_eq!(dropped.set, [("VK_ICD_FILENAMES".to_string(), "/usr/share/vulkan/icd.d/a.json".to_string())], "the root-owned entry stays");
         assert!(!dropped.restart, "none of these needs a fresh start");
         // An AppImage's own copies are fine too.
         let appimage = plan(
@@ -955,8 +982,32 @@ mod linux_start_tests {
             ]),
             exe,
         );
-        assert_eq!(mixed.drop, ["LD_LIBRARY_PATH", "GTK_PATH"]);
+        assert_eq!(mixed.drop, ["GTK_PATH"]);
+        assert_eq!(mixed.set, [("LD_LIBRARY_PATH".to_string(), "/tmp/.mount_lockDaB12/usr/lib".to_string())], "its own entry stays");
         assert!(mixed.restart);
+        // What the AppImage launcher really makes: its folders, then whatever was set before, then a trailing ':'.
+        // An empty entry is the current folder to the loader. Both go; the AppImage's own libraries stay.
+        // (Checked on the real AppImage: with the whole variable dropped it loaded 175 system libraries and 5 of its own.)
+        let launcher = plan(
+            &vars(&[
+                ("APPDIR", "/tmp/.mount_lockDaB12"),
+                ("LD_LIBRARY_PATH", "/tmp/.mount_lockDaB12/usr/lib/:/tmp/.mount_lockDaB12/lib64/:/opt/cuda/lib:"),
+                ("GST_PLUGIN_SYSTEM_PATH", "/tmp/.mount_lockDaB12/usr/lib/gstreamer:"),
+            ]),
+            exe,
+        );
+        assert!(launcher.drop.is_empty());
+        assert_eq!(
+            launcher.set,
+            [
+                ("LD_LIBRARY_PATH".to_string(), "/tmp/.mount_lockDaB12/usr/lib/:/tmp/.mount_lockDaB12/lib64/".to_string()),
+                ("GST_PLUGIN_SYSTEM_PATH".to_string(), "/tmp/.mount_lockDaB12/usr/lib/gstreamer".to_string()),
+            ]
+        );
+        assert!(launcher.restart, "the loader already read the old list");
+        // Trimmed once, the fresh start finds nothing more to do.
+        let again = plan(&vars(&[("APPDIR", "/tmp/.mount_lockDaB12"), ("LD_LIBRARY_PATH", &launcher.set[0].1)]), exe);
+        assert_eq!(again, Default::default());
         // A made-up APPDIR (lockDown isn't running from it) counts for nothing.
         let fake = plan(&vars(&[("APPDIR", "/home/u/fake"), ("GTK_PATH", "/home/u/fake/gtk")]), Path::new("/usr/bin/lockdown"));
         assert_eq!(fake.drop, ["GTK_PATH"]);
