@@ -225,6 +225,7 @@ async function showLock() {
   // Code forced into lockDown at start: always shown, it can't be dismissed.
   $("injectWarn").classList.toggle("hidden", !st.injected);
   $("ptraceWarn").classList.toggle("hidden", !st.ptraceOpen || localStorage.getItem("ptraceWarnHidden") === "1");
+  showReadersWarn();
   keyFilePath = st.keyFile || null;
   setTitle(creating ? "New vault" : mode === "upgrade" ? "Upgrade" : "Locked");
   $("pw2Row").classList.toggle("hidden", !creating);
@@ -287,6 +288,27 @@ $("x11Hide").addEventListener("click", (e) => {
   e.preventDefault();
   localStorage.setItem("x11WarnHidden", "1");
   $("x11Warn").classList.add("hidden");
+});
+// Android before 14: apps with an accessibility service on can read the screen and every key typed, and nothing
+// can keep them out of lockDown's window (Android 14+ does, so no warning there). Dismissed for this list of apps
+// only: if another one turns up, the warning comes back.
+let readersSeen = "";
+async function showReadersWarn() {
+  $("readersWarn").classList.add("hidden");
+  if (!st.mobile) return;
+  let r;
+  try { r = await invoke("screen_readers"); } catch { return; }
+  if (r.shielded || !r.apps.length) return;
+  readersSeen = r.apps.slice().sort().join("
+");
+  if (localStorage.getItem("readersWarnHidden") === readersSeen) return;
+  $("readersApps").textContent = r.apps.join(", ");
+  $("readersWarn").classList.remove("hidden");
+}
+$("readersHide").addEventListener("click", (e) => {
+  e.preventDefault();
+  localStorage.setItem("readersWarnHidden", readersSeen);
+  $("readersWarn").classList.add("hidden");
 });
 $("ptraceHide").addEventListener("click", (e) => {
   e.preventDefault();

@@ -5,7 +5,8 @@
 #   ./run.sh build    build Linux packages (.deb, .rpm, AppImage) into target/release/bundle/ (needs the Tauri CLI)
 #   ./run.sh install  put lockDown in your applications menu (~/.local/bin, ~/.local/share/applications)
 #   ./run.sh install-system   the same, but owned by root in /usr/local (asks for sudo): see "Install" in the README
-#   ./run.sh sign     sign the built packages with your minisign key (see "Verifying a download" in the README)
+#   ./run.sh sign [files]   sign the built packages with your minisign key (see "Verifying a download" in the README),
+#                     plus any files named, such as the Windows installer and the APK from the release
 #   ./run.sh test     run the core and app tests (the end-to-end test drives WebView2 and is Windows-only)
 #
 # Every build uses --locked: exactly the dependency versions in Cargo.lock, the ones the daily audit checks.
@@ -95,6 +96,8 @@ case "${1:-run}" in
         [ -f "$key" ] || { echo "No signing key at $key. Make one with: minisign -G -p minisign.pub -s $key"; exit 1; }
         version="$(sed -n 's/^version = "\(.*\)"/\1/p' app/src-tauri/Cargo.toml | head -1)"
         mapfile -t files < <(find target/release/bundle -maxdepth 2 -type f \( -name "*_${version}_*.deb" -o -name "*-${version}-*.rpm" -o -name "*_${version}_*.AppImage" \))
+        shift
+        files+=("$@")
         [ "${#files[@]}" -gt 0 ] || { echo "No $version packages in target/release/bundle; run ./run.sh build first"; exit 1; }
         for f in "${files[@]}"; do
             minisign -S -s "$key" -m "$f" -t "lockDown $version $(basename "$f")"

@@ -105,6 +105,37 @@ fn watch_idle(app: AppHandle) {
     });
 }
 
+/// Android: checks every second, while a vault is open, whether the screen went off or the phone locked, and locks
+/// the vault if so: the phone's counterpart of locking before sleep and on a locked session (sleep.rs).
+#[cfg(target_os = "android")]
+fn watch_phone(app: AppHandle) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let s = app.state::<AppState>();
+        let open = s.vault.lock().map(|g| g.is_some()).unwrap_or(false);
+        // Asked even while locked, so a screen-off from before the unlock isn't held over to lock it straight away.
+        if phone::should_lock(&app) && open {
+            lock_now(&app, &s);
+            let _ = app.emit("vault-locked", ());
+        }
+    });
+}
+
+/// Android: the apps that can read the screen and keystrokes through accessibility (the lock screen warns).
+/// Empty elsewhere.
+#[tauri::command]
+async fn screen_readers(app: AppHandle) -> Res<serde_json::Value> {
+    #[cfg(target_os = "android")]
+    {
+        serde_json::to_value(phone::screen_readers(&app)?).map_err(err)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(serde_json::json!({ "apps": [], "shielded": false }))
+    }
+}
+
 /// How long a typed master password lets the key file be shown or copied.
 const CONFIRM_SECS: u64 = 60;
 
@@ -1397,6 +1428,9 @@ pub fn run() {
                     }
                 });
             }
+            // Android: lock as soon as the screen goes off or the phone locks, not a minute later.
+            #[cfg(target_os = "android")]
+            watch_phone(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1431,6 +1465,7 @@ pub fn run() {
             set_alias_domain,
             key_file_same_drive,
             make_alias,
+            screen_readers,
             quit
         ])
         .build(tauri::generate_context!())

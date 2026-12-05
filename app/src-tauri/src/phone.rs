@@ -153,3 +153,25 @@ pub fn copy_secret(app: &AppHandle, text: &str, secs: u64) -> Res<()> {
     });
     Ok(())
 }
+
+#[derive(Deserialize)]
+struct ShouldLock {
+    lock: bool,
+}
+
+/// Whether the screen went off (or the phone was locked) since the last call. False if the plugin can't be reached.
+pub fn should_lock(app: &AppHandle) -> bool {
+    call::<ShouldLock>(app, "shouldLock", "").map(|r| r.lock).unwrap_or(false)
+}
+
+/// Apps whose accessibility service is on and can read the screen and what's typed (not real accessibility tools
+/// such as screen readers), and whether this phone shuts them out of lockDown's window (Android 14+).
+#[derive(Serialize, Deserialize)]
+pub struct ScreenReaders {
+    pub apps: Vec<String>,
+    pub shielded: bool,
+}
+
+pub fn screen_readers(app: &AppHandle) -> Res<ScreenReaders> {
+    call(app, "screenReaders", "")
+}

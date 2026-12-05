@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "resources": {
+      "../../scripts/check-update.ps1": "check-update.ps1",
+      "../../scripts/verify-download.cmd": "verify-download.cmd"
+    }
+  }
+}

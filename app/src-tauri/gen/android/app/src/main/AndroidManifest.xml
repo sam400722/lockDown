@@ -3,6 +3,8 @@
     xmlns:tools="http://schemas.android.com/tools">
     <!-- lockDown has no network code. Tauri's template asks for INTERNET; this removes it, also from libraries. -->
     <uses-permission android:name="android.permission.INTERNET" tools:node="remove" />
+    <!-- Android 12+: hide other apps' floating windows while lockDown is in front (MainActivity). Granted without asking. -->
+    <uses-permission android:name="android.permission.HIDE_OVERLAY_WINDOWS" />
 
     <!-- AndroidTV support -->
     <uses-feature android:name="android.software.leanback" android:required="false" />

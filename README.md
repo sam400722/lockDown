@@ -149,12 +149,24 @@ from Windows:
 - *No screenshot blocking:* X11 lets any program read the screen, so the switch is hidden. On Wayland, screen capture
   already asks you first (a portal), so there's nothing for lockDown to add.
 
- the same app and vault format as the desktop. The key file is
-picked once with the system file picker (or saved through the save sheet when the vault is made on the phone),
-then kept in app storage encrypted under a non-exportable Android Keystore key (StrongBox if the phone has one)
-that refuses to work while the phone is locked, so unlocking on the phone needs only the password. Passwords are copied marked sensitive (hidden in Android 13+'s
-clipboard preview) and cleared after 30 s; a shown password is drawn in Rust with the phone's own font;
-screenshots are always blocked (`FLAG_SECURE`). Kotlin side: `gen/android/app/src/main/java/com/sam/lockdown/KeyStorePlugin.kt`.
+**Android (new in v0.3):** the same app and vault format as the desktop.
+- *The key file* is picked once with the system file picker (or saved through the save sheet when the vault is made
+  on the phone), then kept in app storage encrypted under a non-exportable Android Keystore key (StrongBox if the
+  phone has one) that refuses to work while the phone is locked, so unlocking on the phone needs only the password.
+- *Copying* is marked sensitive (hidden in Android 13+'s clipboard preview) and cleared after 30 s.
+- *Shown passwords* are drawn in Rust with the phone's own font.
+- *Screenshots* are always blocked (`FLAG_SECURE`), which also blanks the recent-apps preview.
+- *Locks when the screen goes off* or the phone locks, within a second, as well as after 5 min idle or 1 min in
+  the background.
+- *Accessibility malware,* Android's usual keylogger: on Android 14+ the window is marked data-sensitive, so
+  accessibility services that aren't real accessibility tools (screen readers, switch access) can't read it or
+  what's typed. Older versions can't keep them out, so the lock screen names any that are on.
+- *Overlays:* on Android 12+ other apps' floating windows are hidden while lockDown is in front; on every version
+  taps that arrive while another app covers it are ignored (tapjacking).
+- *No backups and no network:* cloud backup and device-to-device transfer are off, and the `INTERNET` permission is
+  removed.
+
+Kotlin side: `gen/android/app/src/main/java/com/sam/lockdown/` (`KeyStorePlugin.kt`, `MainActivity.kt`).
 
 ## Look
 
@@ -253,6 +265,16 @@ be recovered: that's deliberate.
 - On a computer that has opened the vault before, words for a different key file are refused before anything is
   written.
 
+## Checking for updates
+
+lockDown never goes online, so it can't tell you about a new version itself. A small script does, only when you run
+it: it asks GitHub for the list of releases and compares the newest version number with yours. It downloads and
+installs nothing. From v0.4.1 the installers include it, and each release has it as a download too.
+
+- **Windows:** `powershell -ExecutionPolicy Bypass -File check-update.ps1` (in the folder lockDown is installed in)
+- **Linux:** `sh /usr/lib/lockDown/check-update.sh`, or `sh check-update.sh ~/path/to/lockDown.AppImage`
+- **Android:** compare *Settings > Apps > lockDown* with the [Releases](https://github.com/sam400722/lockDown/releases) page.
+
 ## Verifying a download
 
 Releases from v0.4.1 on are signed with [minisign](https://jedisct1.github.io/minisign/). Each package has a
@@ -263,7 +285,18 @@ GitHub account won't pass this check. The public key (also in [`minisign.pub`](m
 RWS2MZMMrRBPYlJ+jpM23W2Loiwi1Vwia2CaHzCmglsLX4AmWAv2GbaT
 ```
 
-Download the package and its `.minisig` into one folder, then:
+**The easy way:** download the package, its `.minisig`, and the verify script from the same release into one folder:
+
+- **Windows:** double-click `verify-download.cmd`. It checks the newest lockDown download in its folder or in
+  Downloads, or drag a file onto it. Nothing to install: the signature check is built into the script.
+- **Linux:** `sh verify-download.sh` (or `sh verify-download.sh <file>`). Uses minisign if you have it, otherwise
+  OpenSSL 3.
+
+It says **OK** or **NOT OK**. A script downloaded next to a swapped release could be swapped too, so from v0.4.1 the
+installers also put a copy beside lockDown (the install folder on Windows, `/usr/lib/lockDown/` on Linux): once you
+have a genuine lockDown, check later downloads with that copy.
+
+**By hand,** with minisign installed:
 
 ```
 minisign -Vm lockDown_0.4.1_amd64.AppImage -P RWS2MZMMrRBPYlJ+jpM23W2Loiwi1Vwia2CaHzCmglsLX4AmWAv2GbaT

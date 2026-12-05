@@ -1,20 +1,28 @@
 package com.sam.lockdown
 
 import android.app.Activity
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.KeyguardManager
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.os.Build
+import android.os.PowerManager
 import android.os.PersistableBundle
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyInfo
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import android.view.accessibility.AccessibilityManager
+import android.webkit.WebView
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
+import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import java.security.KeyStore
@@ -41,6 +49,54 @@ class DataArgs {
 @TauriPlugin
 class KeyStorePlugin(private val activity: Activity) : Plugin(activity) {
     private val alias = "lockdown-key-file"
+
+    /** Set when the screen turns off; cleared when Rust reads it, so a quick off-and-on between reads still counts. */
+    @Volatile private var screenWentOff = false
+
+    private val screenOff = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) { screenWentOff = true }
+    }
+
+    override fun load(webView: WebView) {
+        // SCREEN_OFF is only delivered to receivers registered at run time, which is what this is.
+        activity.registerReceiver(screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF))
+    }
+
+    /**
+     * Whether lockDown should lock now: the screen went off since the last call, is off, or the phone is locked.
+     * Rust asks every second while a vault is open (lib.rs, watch_phone).
+     */
+    @Command
+    fun shouldLock(invoke: Invoke) {
+        val off = screenWentOff
+        screenWentOff = false
+        val power = activity.getSystemService(Context.POWER_SERVICE) as PowerManager
+        val res = JSObject()
+        res.put("lock", off || !power.isInteractive || phoneLocked())
+        invoke.resolve(res)
+    }
+
+    /**
+     * Accessibility services that are on and can read the screen and what's typed: Android's usual keylogger.
+     * On Android 14+ lockDown's window is marked data-sensitive (MainActivity), which shuts out every service that
+     * isn't a real accessibility tool (a screen reader, switch access); on older phones nothing can, so the lock
+     * screen names them. Tools that declare themselves as such (TalkBack and the like) aren't listed on Android 12+.
+     */
+    @Command
+    fun screenReaders(invoke: Invoke) {
+        val am = activity.getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager
+        val list = JSArray()
+        for (info in am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)) {
+            if (Build.VERSION.SDK_INT >= 31 && info.isAccessibilityTool) continue
+            val si = info.resolveInfo?.serviceInfo
+            val name = try { si?.applicationInfo?.loadLabel(activity.packageManager)?.toString() } catch (e: Exception) { null }
+            list.put(name ?: si?.packageName ?: info.id ?: "an unknown app")
+        }
+        val res = JSObject()
+        res.put("apps", list)
+        res.put("shielded", Build.VERSION.SDK_INT >= 34)
+        invoke.resolve(res)
+    }
 
     private fun keyStore(): KeyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
 
