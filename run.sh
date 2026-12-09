@@ -38,7 +38,7 @@ desktop_entry() {
 Type=Application
 Name=lockDown
 GenericName=Password Vault
-Comment=Post-quantum password, notes and identity vault
+Comment=Quantum-resistant password, notes and identity vault
 Exec=$1
 Icon=lockdown
 Terminal=false

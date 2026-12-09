@@ -8,7 +8,7 @@
 //!   Breaking the vault needs a break of *both*.
 //! * a key commitment tag makes each ciphertext open under exactly one key.
 //!
-//! All of these are symmetric, which is why the vault is post-quantum: Shor's algorithm (the quantum attack on
+//! All of these are symmetric, which is why the vault is quantum-resistant: Shor's algorithm (the quantum attack on
 //! RSA and elliptic curves) does not apply, and Grover's algorithm only halves the 256-bit keys to 128 bits.
 
 use aes_gcm_siv::Aes256GcmSiv;

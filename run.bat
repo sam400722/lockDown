@@ -1,6 +1,6 @@
 @echo off
 rem Starts the lockDown desktop app. Double-click it, or from a terminal:
-rem   run.bat          open the app (dev mode: reloads when the interface files change)
+rem   run.bat          open the app (dev build; run it again after changing the interface files)
 rem   run.bat build    build the Windows installer into target\release\bundle\nsis\
 rem   run.bat test     run all the tests (core, app, and the end-to-end test of the real window)
 setlocal
@@ -20,8 +20,12 @@ set "MODE=%~1"
 if "%MODE%"=="" set "MODE=run"
 
 if /i "%MODE%"=="run" (
+    rem The page is built into the app, as in the installed one. Tauri's dev server isn't used: on this
+    rem computer it serves the page so slowly that the window opens without its styles. Touching the config makes
+    rem the build take in the interface files as they are now.
+    copy /b app\src-tauri\tauri.conf.json +,, app\src-tauri\tauri.conf.json >nul
     cd app\src-tauri
-    cargo tauri dev
+    cargo tauri dev --no-dev-server
     goto :end
 )
 if /i "%MODE%"=="build" (

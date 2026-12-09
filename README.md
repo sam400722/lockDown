@@ -69,7 +69,7 @@ That's the same reason as `install-system` on Linux. For you only, it goes in yo
   through **Argon2id** (1 GiB) and **scrypt** (512 MiB), both mixed with the key file; every key is derived twice,
   from SHA-2 and from SHA-3. Everything is sealed in four layers of unrelated design, each under its own key:
   **AES-256-GCM-SIV** (from AWS-LC, a separate C library), **XChaCha20-Poly1305**, **Serpent-256** and
-  **Threefish-1024**, plus a key commitment and an **HMAC-SHA3-512** over the whole file. Integrity holds if the MAC
+  **Threefish-1024**, plus a key commitment and an **HMAC-SHA3-512** over everything. Integrity holds if the MAC
   or either AEAD holds (PARANOID.md 8.2). Unlocking takes about 2.3 s on purpose.
 - **The key file** is made when the vault is created and must be saved away from the vault (a USB stick is ideal).
   The desktop remembers where it is (path and a one-way fingerprint, never the key) and looks for it on other
@@ -79,11 +79,17 @@ That's the same reason as `install-system` on Linux. For you only, it goes in yo
 - **Wrong tries slow down**: after 3 wrong master passwords in a row, each further try waits 10 seconds (kept on
   disk, so restarting the app doesn't reset it; enforced in Rust, not the page). This only slows guessing in the
   app; a copied vault is guessed outside it, where the 1 GiB Argon2id + scrypt cost per guess is what protects it.
+- **A decoy password** (Security > Decoy password), for when someone forces you to unlock lockDown. It opens a
+  second, separate vault in the same file, which you fill with a few believable logins. Give it under pressure and
+  only the decoy is seen. A file with a decoy looks exactly like one without: same size, same layout, nothing
+  readable. The honest limits are in [PARANOID.md](PARANOID.md) 7.6; the main one is that someone with several
+  copies of the file from different times can see which part of it changes.
 - Logins, notes and identities; titles, usernames, URLs and sizes are encrypted too (body padded to size buckets).
 - **Encrypted export/import** between devices: an export is sealed like the vault, with its own password and the
   same key file; importing merges (newest edit wins, deletions carry over). Old v0.1 exports still import.
 - **Upgrading:** a v0.1 vault opens with its password once, gets a key file, and is re-encrypted; its backup is
-  replaced so no copy that opens without the key file is left. A v0.2 vault is re-saved in the v0.3 format on unlock.
+  replaced so no copy that opens without the key file is left. A v0.2 to v0.4 vault is re-saved in the v0.5 format
+  (with room for a decoy) on unlock.
 - **No password ever reaches the page as text.** Password boxes send each keystroke to Rust and only know how many
   characters they hold; paste is read by Rust; a password you ask to see is drawn by Windows (GDI) and shown as a
   picture. The edit form never receives a saved password (left empty, it keeps it). The key file's contents never

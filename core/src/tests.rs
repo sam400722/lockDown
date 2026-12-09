@@ -1,6 +1,6 @@
 //! Tests that try to break the vault: wrong passwords and key files, every byte flipped, cut-short files,
-//! downgraded or rewritten settings, old copies, the upgrade from lockDown v0.1, and moving items between two
-//! devices. (The seal's own tests, with official vectors and layer ablation, are in cascade/tests.rs.)
+//! downgraded or rewritten settings, old copies, the upgrade from lockDown v0.1, moving items between two
+//! devices, and decoy vaults that mustn't give themselves away. (The seal's own tests, with official vectors and layer ablation, are in cascade/tests.rs.)
 
 use super::*;
 
@@ -65,9 +65,9 @@ fn v1_seal_still_round_trips_for_reading_old_files() {
 // ---------------------------------------------------------------------------------------------- the vault
 
 #[test]
-fn vault_round_trip_is_version_3() {
+fn vault_round_trip_is_version_4() {
     let (_, bytes) = sample();
-    assert_eq!(file_version(&bytes).unwrap(), 3);
+    assert_eq!(file_version(&bytes).unwrap(), 4);
     let v = open(&bytes, PW).unwrap();
     let items = v.items();
     assert_eq!(items.len(), 2);
@@ -93,18 +93,47 @@ fn nothing_readable_in_the_file() {
     }
 }
 
+/// Where this vault's own bytes are in a version 4 file: the header, its slot, and its sealed body.
+fn own_bytes(v: &Vault, bytes: &[u8]) -> Vec<usize> {
+    let f = parse_v4(bytes).unwrap();
+    let base = |s: &[u8]| s.as_ptr() as usize - bytes.as_ptr() as usize;
+    let slot = base(f.slots[v.space]);
+    let region = base(f.regions[v.space]);
+    let sealed = pad(&v.plain_data()).len() + cascade::OVERHEAD;
+    (0..f.header.len()).chain(slot..slot + SLOT).chain(region..region + sealed).collect()
+}
+
 #[test]
 fn every_flipped_byte_of_the_file_is_caught() {
-    let (_, bytes) = sample();
-    // The KDFs run for each attempt, so test every header byte and a spread of positions everywhere else.
+    let (v, bytes) = sample();
+    // Every byte the vault depends on: the header, its slot and its sealed body. (The other space and the random
+    // bytes after the body can't be checked by this vault: they may be another vault's. Flipping them changes nothing
+    // here, as the next test shows.) The KDFs run for each attempt, so every header byte and a spread of the rest.
+    let own = own_bytes(&v, &bytes);
     let (_, hend) = header_of(&bytes);
-    let step = (bytes.len() / 300).max(1);
-    let positions: Vec<usize> = (0..hend + 8).chain((hend + 8..bytes.len()).step_by(step)).chain([bytes.len() - 1]).collect();
+    let rest: Vec<usize> = own.iter().copied().filter(|&i| i >= hend).collect();
+    let step = (rest.len() / 300).max(1);
+    let positions: Vec<usize> = (0..hend).chain(rest.iter().copied().step_by(step)).chain([*rest.last().unwrap()]).collect();
     for i in positions {
         let mut t = bytes.clone();
         t[i] ^= 0x01;
         assert!(open(&t, PW).is_err(), "flipping byte {i} went unnoticed");
     }
+}
+
+#[test]
+fn bytes_outside_the_vault_change_nothing_in_it() {
+    let (v, bytes) = sample();
+    let own: std::collections::HashSet<usize> = own_bytes(&v, &bytes).into_iter().collect();
+    let mut t = bytes.clone();
+    for (i, b) in t.iter_mut().enumerate() {
+        if !own.contains(&i) {
+            *b ^= 0xff;
+        }
+    }
+    let back = open(&t, PW).unwrap();
+    assert_eq!(back.items().len(), 2);
+    assert_eq!(&*back.secret(&back.items()[0].id, 1).unwrap(), "hunter2");
 }
 
 #[test]
@@ -115,7 +144,7 @@ fn cut_short_or_extended_files_are_caught() {
     }
     let mut longer = bytes.clone();
     longer.push(0);
-    assert!(open(&longer, PW).is_err());
+    assert!(open(&longer, PW).is_err(), "the two regions must be the same size");
 }
 
 #[test]
@@ -153,32 +182,40 @@ fn header_cannot_be_rewritten_to_weaker_settings() {
 fn a_file_cant_be_relabelled_another_version() {
     let (v, bytes) = sample();
     let mut t = bytes.clone();
-    for other in [1, 2] {
+    for other in [1, 2, 3] {
         t[8] = other;
-        assert!(open(&t, PW).is_err(), "version 3 relabelled {other} opened");
+        assert!(open(&t, PW).is_err(), "version 4 relabelled {other} opened");
     }
-    // ...nor a version 2 file relabelled 3: the inner layers authenticate different things.
-    let mut old = v.to_bytes_v2();
+    // ...nor a version 2 file relabelled 3, or a version 3 file relabelled 2 or 4.
+    let mut old = v.to_bytes_old(2);
     old[8] = 3;
     assert!(open(&old, PW).is_err());
-    t[8] = 4;
+    let mut old = v.to_bytes_old(3);
+    for other in [2, 4] {
+        old[8] = other;
+        assert!(open(&old, PW).is_err(), "version 3 relabelled {other} opened");
+    }
+    t[8] = 5;
     assert_eq!(open(&t, PW).err(), Some(Error::Format("made by a newer version of lockDown")));
 }
 
 #[test]
-fn a_version_2_file_opens_and_is_saved_as_version_3() {
-    let (mut v, _) = sample();
-    v.next_bytes();
-    let old = v.to_bytes_v2();
-    assert_eq!(file_version(&old).unwrap(), 2);
-    assert_eq!(open(&old, b"nope").err(), Some(Error::WrongKey));
-    let mut back = open(&old, PW).unwrap();
-    assert!(back.needs_save(), "a version 2 file must be re-saved");
-    assert_eq!(back.items().len(), 2);
-    assert_eq!(back.seen(), v.seen(), "same vault id and save count");
-    let new = back.next_bytes();
-    assert_eq!(file_version(&new).unwrap(), 3);
-    assert!(!open(&new, PW).unwrap().needs_save());
+fn version_2_and_3_files_open_and_are_saved_as_version_4() {
+    for version in [2, 3] {
+        let (mut v, _) = sample();
+        v.next_bytes();
+        let old = v.to_bytes_old(version);
+        assert_eq!(file_version(&old).unwrap(), version);
+        assert_eq!(open(&old, b"nope").err(), Some(Error::WrongKey));
+        let mut back = open(&old, PW).unwrap();
+        assert!(back.needs_save(), "a version {version} file must be re-saved");
+        assert_eq!(back.items().len(), 2);
+        assert_eq!(back.seen(), v.seen(), "same vault id and save count");
+        let new = back.next_bytes();
+        assert_eq!(file_version(&new).unwrap(), 4);
+        assert_eq!(header_of(&new).0, header_of(&old).0, "same settings and salts");
+        assert!(!open(&new, PW).unwrap().needs_save());
+    }
 }
 
 #[test]
@@ -194,7 +231,7 @@ fn size_is_padded() {
 #[test]
 fn change_password_keeps_items_and_the_key_file() {
     let (mut v, _) = sample();
-    v.change_password(b"new password", T).unwrap();
+    v.change_password(b"new password").unwrap();
     let bytes = v.to_bytes();
     assert_eq!(open(&bytes, PW).err(), Some(Error::WrongKey));
     assert_eq!(open(&bytes, b"new password").unwrap().items().len(), 2);
@@ -205,11 +242,13 @@ fn change_password_keeps_items_and_the_key_file() {
 fn changing_the_password_replaces_the_vault_key() {
     let (mut v, _) = sample();
     let old_vault_key = v.vault_key.open_array::<64>();
-    v.change_password(b"new password", T).unwrap();
+    v.change_password(b"new password").unwrap();
     let bytes = v.to_bytes();
     // Someone holding the old vault key can't open the body saved after the change.
-    let f = parse(&bytes).unwrap();
-    assert!(cascade::open(&Roots::from_vault_key(&old_vault_key), f.body_aad, f.body, f.format).is_err());
+    let f = parse_v4(&bytes).unwrap();
+    let sealed = pad(&v.plain_data()).len() + cascade::OVERHEAD;
+    let aad = body_aad(f.header, v.space, f.slots[v.space]);
+    assert!(cascade::open(&Roots::from_vault_key(&old_vault_key), &aad, &f.regions[v.space][..sealed], Format::V3).is_err());
     // ...but the new password still opens everything.
     assert_eq!(open(&bytes, b"new password").unwrap().items().len(), 2);
 }
@@ -278,7 +317,7 @@ fn a_v1_vault_is_upgraded_on_first_open() {
     assert!(!v.needs_save());
 
     // The saved file is Paranoid: version 3, needs the key file, keeps the items, id and save count.
-    assert_eq!(file_version(&new).unwrap(), 3);
+    assert_eq!(file_version(&new).unwrap(), 4);
     assert_eq!(Vault::open(&new, PW, &[0; 32], T).err(), Some(Error::WrongKey), "key file now required");
     let again = open(&new, PW).unwrap();
     assert_eq!(again.items().len(), 2);
@@ -304,7 +343,7 @@ fn export_and_import_between_two_devices() {
 
     // PC -> phone.
     let file = pc.export(b"transfer pw").unwrap();
-    assert_eq!(file_version(&file).unwrap(), 3);
+    assert_eq!(file_version(&file).unwrap(), 4);
     assert_eq!(phone.import(&file, b"wrong").err(), Some(Error::WrongKey));
     let r = phone.import(&file, b"transfer pw").unwrap();
     assert_eq!((r.added, r.updated), (2, 0));
@@ -476,8 +515,8 @@ fn the_screenshot_setting_is_inside_the_encrypted_body() {
     assert!(open(&bytes, PW).unwrap().allow_screenshots(), "saved");
     // Tampering with the file to turn it on is caught like any other edit.
     let mut forged = before.clone();
-    let n = forged.len();
-    forged[n - 40] ^= 1;
+    let last = *own_bytes(&v, &before).last().unwrap();
+    forged[last - 40] ^= 1;
     assert!(open(&forged, PW).is_err());
     // Exports don't carry it: each vault decides for itself.
     let mut fresh = Vault::create(b"another device", &KF, T).unwrap();
@@ -616,4 +655,150 @@ fn recovery_words_survive_tricky_input() {
     let _ = words_to_key_file(&withact.join(" ")); // checksum decides; no panic either way
     // A huge paste doesn't hang or panic.
     let _ = check_words(&"abandon ".repeat(100_000));
+}
+
+// ---------------------------------------------------------------------------------------------- decoy vaults
+
+const DECOY: &[u8] = b"a decoy password for show";
+
+/// The sample vault with a decoy holding one harmless login, saved. Returns the real vault and the file.
+fn with_decoy() -> (Vault, Vec<u8>) {
+    let (mut v, _) = sample();
+    v.create_decoy(DECOY).unwrap();
+    let bytes = v.next_bytes();
+    let mut d = open(&bytes, DECOY).unwrap();
+    d.upsert(login("Weather forum", "sunny123")).unwrap();
+    let bytes = d.next_bytes();
+    (v, bytes)
+}
+
+#[test]
+fn each_password_opens_its_own_vault_and_only_that() {
+    let (_, bytes) = with_decoy();
+    let real = open(&bytes, PW).unwrap();
+    let decoy = open(&bytes, DECOY).unwrap();
+    assert_eq!(real.items().iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), ["Email", "Safe code"]);
+    assert_eq!(decoy.items().iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), ["Weather forum"]);
+    assert_ne!(real.seen().vault_id, decoy.seen().vault_id);
+    assert_ne!(real.space, decoy.space);
+    assert_eq!(open(&bytes, b"neither").err(), Some(Error::WrongKey));
+    assert_eq!(Vault::open(&bytes, DECOY, &[1; 32], T).err(), Some(Error::WrongKey), "the decoy needs the key file too");
+}
+
+#[test]
+fn saving_either_vault_keeps_the_other_intact() {
+    let (_, bytes) = with_decoy();
+    // The real vault grows well past the regions' size; the decoy must survive being moved along.
+    let mut real = open(&bytes, PW).unwrap();
+    for i in 0..1500 {
+        real.upsert(login(&format!("site {i} with a longish title to fill the body"), "pw")).unwrap();
+    }
+    let grown = real.next_bytes();
+    assert!(grown.len() > bytes.len());
+    let mut decoy = open(&grown, DECOY).unwrap();
+    assert_eq!(decoy.items().len(), 1);
+    decoy.upsert(login("Recipes", "pasta")).unwrap();
+    let after = decoy.next_bytes();
+    assert_eq!(after.len(), grown.len(), "a small vault doesn't shrink the file");
+    assert_eq!(open(&after, PW).unwrap().items().len(), 1502);
+    assert_eq!(open(&after, DECOY).unwrap().items().len(), 2);
+}
+
+#[test]
+fn a_file_with_a_decoy_looks_like_one_without() {
+    // Same size and layout, the same header, and no byte statistic that sets the used space apart from filler.
+    let (v, plain) = sample();
+    let (_, decoyed) = with_decoy();
+    assert_eq!(plain.len(), decoyed.len(), "same size with and without a decoy");
+    let (h1, _) = header_of(&plain);
+    let (h2, _) = header_of(&decoyed);
+    assert_eq!(h1.len(), h2.len());
+    // Each space of the decoyed file (slot, then body and filler) should look like random bytes: count how often
+    // each byte value appears and compare with what random data gives (a chi-squared test, loose bound).
+    let f = parse_v4(&decoyed).unwrap();
+    for space in [0, 1] {
+        for part in [f.slots[space], f.regions[space]] {
+            let mut counts = [0f64; 256];
+            for &b in part {
+                counts[b as usize] += 1.0;
+            }
+            let e = part.len() as f64 / 256.0;
+            let chi: f64 = counts.iter().map(|c| (c - e) * (c - e) / e).sum();
+            assert!(chi < 400.0, "space {space} doesn't look random (chi² {chi:.0})");
+        }
+    }
+    let _ = v;
+}
+
+#[test]
+fn small_and_middling_vaults_make_files_of_one_size() {
+    let empty = Vault::create(b"pw", &KF, T).unwrap().to_bytes();
+    let mut v = Vault::create(b"pw", &KF, T).unwrap();
+    for i in 0..500 {
+        v.upsert(login(&format!("site {i}"), "a password of some length")).unwrap();
+    }
+    assert_eq!(empty.len(), v.to_bytes().len(), "an empty vault and one with 500 logins should be the same size");
+}
+
+#[test]
+fn the_vault_lands_in_a_random_space() {
+    let spaces: std::collections::HashSet<usize> = (0..40).map(|_| Vault::create(b"pw", &KF, T).unwrap().space).collect();
+    assert_eq!(spaces.len(), 2, "always the same space would tell an attacker where to look");
+}
+
+#[test]
+fn a_decoy_password_must_differ_and_a_new_password_mustnt_open_the_other_space() {
+    let (mut v, _) = sample();
+    assert_eq!(v.create_decoy(PW).err(), Some(Error::PasswordInUse));
+    v.create_decoy(DECOY).unwrap();
+    assert_eq!(v.change_password(DECOY).err(), Some(Error::PasswordInUse), "both spaces would open with it");
+    v.change_password(b"a fresh master password").unwrap();
+    let bytes = v.to_bytes();
+    assert_eq!(open(&bytes, b"a fresh master password").unwrap().items().len(), 2);
+    assert_eq!(open(&bytes, DECOY).unwrap().items().len(), 0, "the decoy survives the real password's change");
+    // ...and the other way round: changing the decoy's password leaves the real vault alone.
+    let mut d = open(&bytes, DECOY).unwrap();
+    d.change_password(b"another decoy").unwrap();
+    let bytes = d.next_bytes();
+    assert_eq!(open(&bytes, b"a fresh master password").unwrap().items().len(), 2);
+    assert_eq!(open(&bytes, b"another decoy").unwrap().items().len(), 0);
+}
+
+#[test]
+fn a_new_decoy_replaces_the_old_one() {
+    let (mut v, bytes) = with_decoy();
+    v = open(&bytes, PW).map(|_| v).unwrap();
+    let mut real = open(&bytes, PW).unwrap();
+    real.create_decoy(b"second decoy").unwrap();
+    let bytes = real.next_bytes();
+    assert_eq!(open(&bytes, DECOY).err(), Some(Error::WrongKey), "the first decoy is gone");
+    assert_eq!(open(&bytes, b"second decoy").unwrap().items().len(), 0);
+    assert_eq!(open(&bytes, PW).unwrap().items().len(), 2);
+    let _ = v;
+}
+
+#[test]
+fn the_spaces_cant_be_swapped() {
+    let (_, bytes) = with_decoy();
+    let f = parse_v4(&bytes).unwrap();
+    let mut swapped = f.header.to_vec();
+    for part in [f.slots[1], f.slots[0], f.regions[1], f.regions[0]] {
+        swapped.extend_from_slice(part);
+    }
+    assert!(open(&swapped, PW).is_err());
+    assert!(open(&swapped, DECOY).is_err());
+}
+
+#[test]
+fn rollback_records_say_nothing_without_the_vault_id() {
+    let s = Seen { vault_id: "0123456789abcdef0123456789abcdef".into(), generation: 41 };
+    let r = s.seal();
+    assert_eq!(Seen::open(&r, &s.vault_id), Some(41));
+    assert_eq!(Seen::open(&r, "fedcba9876543210fedcba9876543210"), None);
+    assert_ne!(r, s.seal(), "fresh nonce each time, so two records of one vault can't be matched");
+    assert!(!r.contains("0123") && !r.contains("41"));
+    let filler = Seen::filler();
+    assert_eq!(filler.len(), r.len(), "filler looks like a record");
+    assert_eq!(Seen::open(&filler, &s.vault_id), None);
+    assert_eq!(Seen::open("not base64!", &s.vault_id), None);
 }

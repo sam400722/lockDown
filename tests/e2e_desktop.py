@@ -15,6 +15,7 @@ proc = subprocess.Popen([EXE], env=env)
 print("pid", proc.pid)
 MASTER = "example test passphrase not a real one"
 SECRET = "example-test-secret-not-real"
+DECOY = "example decoy passphrase for show"
 ok = True
 def check(cond, msg):
     global ok
@@ -138,6 +139,9 @@ try:
         page.wait_for_selector("#modalTitle:has-text('A second copy')")
         check(True, "after creating, a second copy of the key file is offered")
         page.click("#modalBody button:has-text('Not now')")
+        page.wait_for_selector("#modalTitle:has-text('Recovery words')")
+        check(True, "then the recovery words are offered")
+        page.click("#modalBody button:has-text('Later')")
         keys = [f for f in os.listdir(USB) if f.endswith(".ldkey")]
         check(len(keys) == 1, f"one key file saved where chosen: {keys}")
         KEYFILE = os.path.join(USB, keys[0])
@@ -154,13 +158,13 @@ try:
         type_secret(page, ".efield input[placeholder=Password]", SECRET)
         page.fill(".efield input[placeholder=Website]", "https://bank.example")
         check(page.locator(".efield input.nm").count() == 0, "field names are fixed labels, not editable")
-        page.click(".edit .addEmail")
-        check(page.evaluate("[...document.querySelectorAll('.efield .nm')].map(e => e.textContent).slice(0, 2).join()") == "Username,Email",
-              "the + under Username adds an Email field right below it")
-        check(page.locator(".edit .addEmail").count() == 0, "the + goes away once there's an Email field")
+        page.click(".edit .addBar button:has-text('Email')")
+        check(page.evaluate("[...document.querySelectorAll('.efield .nm')].map(e => e.textContent).includes('Email')"),
+              "Add: Email adds an Email field")
+        check(page.locator(".edit .addBar button:has-text('Email')").count() == 0, "the Email button goes away once there's an Email field")
         page.fill(".efield input[placeholder=Email]", "sam.mail@example.com")
-        page.click(".edit button:has-text('Add a field')")
-        check(page.locator(".efield input.nm").count() == 1, "a field added with 'Add a field' can be named")
+        page.click(".edit .addBar button:has-text('Other field')")
+        check(page.locator(".efield input.nm").count() == 1, "a field added with 'Other field' can be named")
         page.click(".edit button:has-text('Save')")
         page.wait_for_selector(".list li:has-text('Example Bank')")
         page.wait_for_selector(".detail .val:has-text('sam.mail@example.com')")
@@ -238,7 +242,7 @@ try:
         check(os.path.exists(DATA + ".local") and os.path.exists(KEYFILE[:-len("ldkey")] + "ldseen"),
               "the newest save is also recorded in the local folder and next to the key file")
         check(all(s.encode() not in raw for s in [SECRET, "Example Bank", "sam@example.com", "fridge", "Sam Test"]), f"vault file ({len(raw)} bytes) reveals nothing")
-        check(raw[:9] == b"LOCKDOWN\x03" and b'"mode":"paranoid"' in raw[:400], "the vault is format 3, Paranoid")
+        check(raw[:9] == b"LOCKDOWN\x04" and b'"mode":"paranoid"' in raw[:400], "the vault is format 4, Paranoid")
         check(kf[18:] not in raw, "the key file's secret isn't in the vault")
 
         # A second copy of the key file, through the command the Tools menu uses
@@ -253,13 +257,15 @@ try:
         # Export / import round trip through the commands (the native file dialog can't be driven here)
         fill_slot = "(a) => window.__TAURI__.core.invoke('secure_input', {slot: a[0], op: 'insert', text: a[1]})"
         page.evaluate(fill_slot, ["t1", "transfer password 1"])
-        b64 = page.evaluate("window.__TAURI__.core.invoke('export_vault', {passwordSlot: 't1'})")
+        export = os.path.join(USB, "transfer.lockdown")
+        page.evaluate("(p) => window.__TAURI__.core.invoke('export_vault', {passwordSlot: 't1', path: p})", export)
+        check(os.path.exists(export) and open(export, "rb").read()[:9] == b"LOCKDOWN\x04", "the export is written where chosen, format 4")
         page.evaluate(fill_slot, ["t2", "transfer password 1"])
-        r = page.evaluate("(d) => window.__TAURI__.core.invoke('import_vault', {data: d, passwordSlot: 't2'})", b64)
+        r = page.evaluate("(p) => window.__TAURI__.core.invoke('import_vault', {path: p, passwordSlot: 't2'})", export)
         check(r == {"added": 0, "updated": 0, "deleted": 0, "unchanged": 3}, f"re-import of own export changes nothing: {r}")
         try:
             page.evaluate(fill_slot, ["t3", "nope"])
-            page.evaluate("(d) => window.__TAURI__.core.invoke('import_vault', {data: d, passwordSlot: 't3'})", b64); check(False, "wrong export password rejected")
+            page.evaluate("(p) => window.__TAURI__.core.invoke('import_vault', {path: p, passwordSlot: 't3'})", export); check(False, "wrong export password rejected")
         except Exception as e: check("wrong password" in str(e), "wrong export password rejected")
 
         # Lock, wrong password, right password
@@ -301,6 +307,34 @@ try:
         page.evaluate("window.__TAURI__.core.invoke('list_items').then(l => window.__TAURI__.core.invoke('delete_item', {id: l.find(i => i.title === 'Wifi').id}))")
         check(len(page.evaluate("window.__TAURI__.core.invoke('list_items')")) == 2, "delete works")
 
+        # Decoy password: a second, empty vault in the same file, opened by its own password with the same key file
+        size_before = os.path.getsize(os.path.join(DATA, "vault.lockdown"))
+        # Through the real dialogs, typed key by key: the memory scan below must not find a password the test put in.
+        page.click("#tpDecoy"); page.wait_for_selector("#modalTitle:has-text('Decoy password')")
+        page.click("#modalBody button:has-text('Set a decoy password')")
+        page.wait_for_selector("#modalTitle:has-text('Current master password')")
+        type_secret(page, "#askA", MASTER); page.click("#modalBody button:has-text('OK')")
+        page.wait_for_selector("#askB")  # the second password dialog asks twice
+        type_secret(page, "#askA", DECOY); type_secret(page, "#askB", DECOY); page.click("#modalBody button:has-text('OK')")
+        page.wait_for_selector("#toastText:has-text('Decoy password set')", timeout=30000)
+        check(os.path.getsize(os.path.join(DATA, "vault.lockdown")) == size_before, "a decoy doesn't change the file's size")
+        page.click("#lockNow"); page.wait_for_selector("#lockBtn:has-text('Unlock')")
+        type_secret(page, "#pw1", DECOY); page.click("#lockBtn")
+        page.wait_for_selector("#vaultScreen:not(.hidden)", timeout=30000)
+        check(page.evaluate("window.__TAURI__.core.invoke('list_items')") == [], "the decoy password opens an empty decoy vault")
+        page.click("#lockNow"); page.wait_for_selector("#lockBtn:has-text('Unlock')")
+        type_secret(page, "#pw1", MASTER); page.click("#lockBtn")
+        page.wait_for_selector(".list li:has-text('Example Bank')", timeout=30000)
+        check(len(page.evaluate("window.__TAURI__.core.invoke('list_items')")) == 2, "the master password still opens the real vault")
+
+        # Screenshot protection: on by default; allowing screenshots takes it off and is remembered (inside the vault)
+        check(window_affinity(proc.pid) == [0x11], "the window is hidden from screenshots by default")
+        page.evaluate("window.__TAURI__.core.invoke('set_allow_screenshots', {allow: true})")
+        check(window_affinity(proc.pid) == [0] and page.evaluate("window.__TAURI__.core.invoke('get_settings')")["allowScreenshots"],
+              "allowing screenshots shows the window to them, and is saved")
+        page.evaluate("window.__TAURI__.core.invoke('set_allow_screenshots', {allow: false})")
+        check(window_affinity(proc.pid) == [0x11], "blocking screenshots again hides it")
+
         # Rollback: put back the older vault file read above (before the delete) and try to unlock it
         page.click("#lockNow"); page.wait_for_selector("#lockBtn:has-text('Unlock')")
         open(os.path.join(DATA, "vault.lockdown"), "wb").write(raw)
@@ -327,14 +361,6 @@ try:
             check(c[MASTER] == 0 and c[SECRET] == 0, f"no password in the memory of {label}")
         page.screenshot(path=os.path.join(SCR, "ld_3_list.png"))
 
-        # Screenshot protection: on by default; allowing screenshots takes it off and is remembered
-        check(window_affinity(proc.pid) == [0x11], "the window is hidden from screenshots by default")
-        page.evaluate("window.__TAURI__.core.invoke('set_allow_screenshots', {allow: true})")
-        check(window_affinity(proc.pid) == [0] and '"allowScreenshots":true' in open(os.path.join(DATA, "settings.json")).read(),
-              "allowing screenshots shows the window to them, and is saved")
-        page.evaluate("window.__TAURI__.core.invoke('set_allow_screenshots', {allow: false})")
-        check(window_affinity(proc.pid) == [0x11], "blocking screenshots again hides it")
-
         # Starting over (password forgotten or key file lost): the old vault is set aside, a new one can be made
         old = open(os.path.join(DATA, "vault.lockdown"), "rb").read()
         page.click("#forgot"); page.wait_for_selector("#modalTitle:has-text('Start over')")
@@ -351,6 +377,7 @@ try:
         type_secret(page, "#pw1", MASTER + " new"); type_secret(page, "#pw2", MASTER + " new"); page.click("#lockBtn")
         page.wait_for_selector("#modalTitle:has-text('Your key file')"); page.click("#modalBody button:has-text('Continue')")
         page.wait_for_selector("#modalTitle:has-text('A second copy')", timeout=30000); page.click("#modalBody button:has-text('Not now')")
+        page.wait_for_selector("#modalTitle:has-text('Recovery words')"); page.click("#modalBody button:has-text('Later')")
         check(page.evaluate("window.__TAURI__.core.invoke('list_items')") == [], "after starting over, the new vault is empty")
 except Exception:
     # Keep a picture of the window for whoever reads the failure.
@@ -395,8 +422,9 @@ try:
         page.wait_for_selector(".list li:has-text('Old Bank')", timeout=30000)
         check(True, "the upgrade keeps the old items")
         page.wait_for_selector("#modalTitle:has-text('A second copy')"); page.click("#modalBody button:has-text('Not now')")
+        page.wait_for_selector("#modalTitle:has-text('Recovery words')"); page.click("#modalBody button:has-text('Later')")
         v = open(os.path.join(DATA2, "vault.lockdown"), "rb").read(); bak = open(os.path.join(DATA2, "vault.lockdown.bak"), "rb").read()
-        check(v[8] == 3 and bak[8] == 3, "the vault and its backup are both Paranoid now: no copy opens without the key file")
+        check(v[8] == 4 and bak[8] == 4, "the vault and its backup are both Paranoid now: no copy opens without the key file")
         check(len([f for f in os.listdir(USB2) if f.endswith(".ldkey")]) == 1, "the upgrade saved a key file")
         page.click("#lockNow"); page.wait_for_selector("#lockBtn:has-text('Unlock')")
         type_secret(page, "#pw1", OLD_PW); page.click("#lockBtn")

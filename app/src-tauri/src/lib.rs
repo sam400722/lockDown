@@ -288,8 +288,13 @@ fn same_drive(a: &Path, b: &Path) -> bool {
 // 2. `vaults.seen` in a second folder on this PC (the local app data; the vault lives in the roaming one);
 // 3. `<key file>.ldseen` next to the key file, usually on a USB stick.
 //
-// Putting back an old vault now needs all three put back (or deleted) together, the USB stick included. Each file
-// holds a list of {vault id, save number}; neither is secret. Records only ever go up.
+// Putting back an old vault now needs all three put back (or deleted) together, the USB stick included. Records
+// only ever go up.
+//
+// Each file holds a list of sealed records ([`Seen::seal`]): one opens only with its vault's id, which is only inside
+// the vault. The list is padded with random filler to at least [`SEEN_MIN`] and shuffled on every write. So a record
+// file doesn't say how many vaults this device opens, which would give a decoy away (PARANOID.md 7.6). Versions
+// before 0.5 wrote plain {vault id, save number} records; they're read, and sealed at the next write.
 
 /// Record 1: next to the vault.
 fn seen_path(path: &Path) -> PathBuf {
@@ -308,28 +313,84 @@ fn seen_files(s: &AppState, key_file: Option<&Path>) -> Vec<PathBuf> {
     v
 }
 
-/// The records in one file. Older versions wrote a single record, not a list.
-fn read_seen_file(p: &Path) -> Vec<Seen> {
+/// The fewest records a file holds: the rest is filler.
+const SEEN_MIN: usize = 8;
+
+/// One entry of a record file.
+enum Record {
+    Sealed(String),
+    /// Written by versions before 0.5.
+    Plain(Seen),
+}
+
+/// The records in one file. Older versions wrote plain records, and before that a single one, not a list.
+fn read_seen_file(p: &Path) -> Vec<Record> {
     let Ok(b) = read_capped(p, MAX_SMALL_FILE) else { return Vec::new() };
-    serde_json::from_slice::<Vec<Seen>>(&b)
-        .or_else(|_| serde_json::from_slice::<Seen>(&b).map(|s| vec![s]))
-        .unwrap_or_default()
+    let items = match serde_json::from_slice::<serde_json::Value>(&b) {
+        Ok(serde_json::Value::Array(a)) => a,
+        Ok(one) => vec![one],
+        Err(_) => return Vec::new(),
+    };
+    items
+        .into_iter()
+        .filter_map(|x| match x {
+            serde_json::Value::String(r) => Some(Record::Sealed(r)),
+            other => serde_json::from_value::<Seen>(other).ok().map(Record::Plain),
+        })
+        .collect()
+}
+
+/// The save number in `r` if it is vault `id`'s.
+fn generation_in(r: &Record, id: &str) -> Option<u64> {
+    match r {
+        Record::Sealed(r) => Seen::open(r, id),
+        Record::Plain(p) => (p.vault_id == id).then_some(p.generation),
+    }
 }
 
 /// The newest save of vault `id` recorded in any of `files`.
 fn newest_seen(files: &[PathBuf], id: &str) -> Option<Seen> {
-    files.iter().flat_map(|f| read_seen_file(f)).filter(|s| s.vault_id == id).max_by_key(|s| s.generation)
+    let newest = files.iter().flat_map(|f| read_seen_file(f)).filter_map(|r| generation_in(&r, id)).max()?;
+    Some(Seen { vault_id: id.to_string(), generation: newest })
 }
 
-/// Raises the record for this vault in one file (never lowers it), keeping other vaults' records.
+/// Raises the record for this vault in one file (never lowers it), keeping other records unchanged.
+///
+/// A vault with no record yet takes the place of a random entry once the file is full, so the list never grows
+/// when a decoy is first opened. The entry may be filler, or (less likely) another vault's record: that vault then
+/// has one record fewer, and is told there's no record of it only if it has lost all three.
 fn write_seen_file(p: &Path, now: &Seen) -> Res<()> {
-    let mut list = read_seen_file(p);
-    match list.iter_mut().find(|s| s.vault_id == now.vault_id) {
-        Some(s) if s.generation >= now.generation => return Ok(()),
-        Some(s) => s.generation = now.generation,
-        None => list.push(now.clone()),
+    let list = read_seen_file(p);
+    let mine = list.iter().filter_map(|r| generation_in(r, &now.vault_id)).max();
+    let newest = mine.unwrap_or(0).max(now.generation);
+    let mut out: Vec<String> = list
+        .into_iter()
+        .filter(|r| generation_in(r, &now.vault_id).is_none())
+        .map(|r| match r {
+            Record::Sealed(r) => r,
+            Record::Plain(p) => p.seal(),
+        })
+        .collect();
+    if mine.is_none() && out.len() >= SEEN_MIN {
+        let mut b = [0u8; 4];
+        lockdown_core::crypto::random_bytes(&mut b);
+        out.swap_remove(u32::from_le_bytes(b) as usize % out.len());
     }
-    write_private(p, &serde_json::to_vec(&list).map_err(err)?).map_err(err)
+    out.push(Seen { vault_id: now.vault_id.clone(), generation: newest }.seal());
+    while out.len() < SEEN_MIN {
+        out.push(Seen::filler());
+    }
+    shuffle(&mut out);
+    write_private(p, &serde_json::to_vec(&out).map_err(err)?).map_err(err)
+}
+
+/// Puts `v` in a random order (Fisher-Yates), so where a record sits doesn't say which vault was saved last.
+fn shuffle<T>(v: &mut [T]) {
+    for i in (1..v.len()).rev() {
+        let mut b = [0u8; 4];
+        lockdown_core::crypto::random_bytes(&mut b);
+        v.swap(i, u32::from_le_bytes(b) as usize % (i + 1));
+    }
 }
 
 /// Records the vault's current save everywhere. The record next to the vault must succeed (as before); the
@@ -756,7 +817,7 @@ async fn unlock(app: AppHandle, password_slot: String, key_file_path: String) ->
         let password = s.inputs.take(&password_slot)?;
         check_wait(&s.dir)?;
         let bytes = read_vault(&s.path)?;
-        // Version 2 (v0.2.0) opens here too; it is re-saved as version 3 straight away (needs_save).
+        // Versions 2 and 3 open here too; they are re-saved as version 4 straight away.
         if file_version(&bytes).map_err(err)? < 2 {
             return Err("this vault needs upgrading first".into());
         }
@@ -766,11 +827,10 @@ async fn unlock(app: AppHandle, password_slot: String, key_file_path: String) ->
         let record = key_record_path(&key_file_path);
         let notice = check_rollback(&seen_files(s, record.as_deref()), &v)?;
         *s.key_path.lock().map_err(err)? = record.clone();
-        if v.needs_save() {
-            save(s, &mut v)?;
-        } else {
-            record_seen(&seen_files(s, record.as_deref()), &v)?;
-        }
+        // Saved on every unlock, not only when it needs it: then the space that changed last (as the backup next to
+        // it shows) is always the vault just opened, so it can't point past a decoy to the space in use (PARANOID.md
+        // 7.6). Saving also upgrades older files.
+        save(s, &mut v)?;
         keep_key_file(app, s, &key_file_path, &kf)?;
         *s.vault.lock().map_err(err)? = Some(v);
         set_lock_at(s, IDLE_SECS);
@@ -958,13 +1018,19 @@ async fn confirm_master_password(app: AppHandle, password_slot: String) -> Res<(
         let password = s.inputs.take(&password_slot)?;
         check_wait(&s.dir)?;
         let bytes = read_vault(&s.path)?;
-        let kf = with_vault(s, |v| Ok(v.key_file()))?;
-        Vault::open(&bytes, password.as_bytes(), &kf, kdf())
-            .map_err(|_| note_wrong_try(&s.dir, "that isn't the master password".to_string()))?;
+        if !with_vault(s, |v| Ok(is_own_password(&bytes, password.as_bytes(), v)))? {
+            return Err(note_wrong_try(&s.dir, "that isn't the master password".to_string()));
+        }
         note_right_try(&s.dir);
         grant_confirmed(s, CONFIRM_SECS)
     })
     .await
+}
+
+/// Whether `password` is the unlocked vault's own: it must open the saved file *and* open this vault there, not the
+/// file's other space (a decoy, or the vault a decoy is in front of).
+fn is_own_password(bytes: &[u8], password: &[u8], v: &Vault) -> bool {
+    Vault::open(bytes, password, &v.key_file(), kdf()).is_ok_and(|o| o.seen().vault_id == v.seen().vault_id)
 }
 
 #[tauri::command]
@@ -975,11 +1041,33 @@ async fn change_password(app: AppHandle, current_slot: String, new_slot: String)
         check_wait(&s.dir)?;
         let bytes = read_vault(&s.path)?;
         with_vault(s, |v| {
-            Vault::open(&bytes, current.as_bytes(), &v.key_file(), kdf())
-                .map_err(|_| note_wrong_try(&s.dir, "the current password is wrong".to_string()))?;
+            if !is_own_password(&bytes, current.as_bytes(), v) {
+                return Err(note_wrong_try(&s.dir, "the current password is wrong".to_string()));
+            }
             note_right_try(&s.dir);
-            v.change_password(new.as_bytes(), kdf()).map_err(err)?;
+            v.change_password(new.as_bytes()).map_err(err)?;
             save_replacing_backup(s, v)
+        })
+    })
+    .await
+}
+
+/// Sets a decoy password (PARANOID.md 7.6): a new, empty vault in the file's other space, opened by that password
+/// and the same key file. Whatever the other space held is replaced. The current password is asked first, as for a
+/// password change. The decoy is filled by unlocking with its password.
+#[tauri::command]
+async fn set_decoy_password(app: AppHandle, current_slot: String, decoy_slot: String) -> Res<()> {
+    blocking(app, move |s, _app| {
+        let (current, decoy) = (s.inputs.take(&current_slot)?, s.inputs.take(&decoy_slot)?);
+        check_wait(&s.dir)?;
+        let bytes = read_vault(&s.path)?;
+        with_vault(s, |v| {
+            if !is_own_password(&bytes, current.as_bytes(), v) {
+                return Err(note_wrong_try(&s.dir, "the current password is wrong".to_string()));
+            }
+            note_right_try(&s.dir);
+            v.create_decoy(decoy.as_bytes()).map_err(err)?;
+            save(s, v)
         })
     })
     .await
@@ -1488,6 +1576,7 @@ pub fn run() {
             restore_key_file,
             lock,
             change_password,
+            set_decoy_password,
             list_items,
             get_item,
             render_secret,
@@ -1847,7 +1936,7 @@ mod tests {
         save(&s, &mut v).unwrap(); // now a .bak exists, under the old password
         assert!(open(&std::fs::read(bak_path(&path)).unwrap(), b"old password").is_ok());
 
-        v.change_password(b"new password", Kdf::TEST).unwrap();
+        v.change_password(b"new password").unwrap();
         save_replacing_backup(&s, &mut v).unwrap();
         for f in [path.clone(), bak_path(&path)] {
             let bytes = std::fs::read(&f).unwrap();
@@ -1931,7 +2020,7 @@ mod tests {
         let files = seen_files(&s, Some(&key));
         assert_eq!(files.len(), 3);
         for f in &files {
-            assert_eq!(read_seen_file(f), vec![v.seen()], "{f:?}");
+            assert_eq!(newest_seen(&[f.clone()], &v.seen().vault_id), Some(v.seen()), "{f:?}");
         }
         assert!(files[1].starts_with(&s.local_dir) && files[2] == key_seen_path(&key));
         cleanup(&s, &key);
@@ -1977,9 +2066,54 @@ mod tests {
         write_seen_file(&f, &Seen { vault_id: "a".into(), generation: 2 }).unwrap(); // lower: ignored
         assert_eq!(newest_seen(&[f.clone()], "a"), Some(a));
         assert_eq!(newest_seen(&[f.clone()], "b").unwrap().generation, 1);
-        // A single record, as older versions wrote vault.seen, still reads.
+        // A single record, as older versions wrote vault.seen, still reads; so does a list of plain ones.
         std::fs::write(&f, br#"{"vault_id":"c","generation":9}"#).unwrap();
-        assert_eq!(newest_seen(&[f], "c").unwrap().generation, 9);
+        assert_eq!(newest_seen(&[f.clone()], "c").unwrap().generation, 9);
+        std::fs::write(&f, br#"[{"vault_id":"c","generation":9},{"vault_id":"d","generation":3}]"#).unwrap();
+        write_seen_file(&f, &Seen { vault_id: "c".into(), generation: 10 }).unwrap();
+        assert_eq!(newest_seen(&[f.clone()], "c").unwrap().generation, 10);
+        assert_eq!(newest_seen(&[f.clone()], "d").unwrap().generation, 3, "plain records of other vaults are kept, sealed");
+        assert!(!std::fs::read_to_string(&f).unwrap().contains("vault_id"), "no plain record left");
+        cleanup(&s, &key);
+    }
+
+    #[test]
+    fn record_files_dont_say_how_many_vaults_there_are() {
+        // One vault or two (a real one and a decoy) leave record files of the same size and shape, with no id in them.
+        let (s, key) = state("count");
+        let (one, two) = (s.local_dir.join("one.seen"), s.local_dir.join("two.seen"));
+        let (real, decoy) = (Seen { vault_id: "1".repeat(32), generation: 40 }, Seen { vault_id: "2".repeat(32), generation: 3 });
+        write_seen_file(&one, &real).unwrap();
+        write_seen_file(&two, &real).unwrap();
+        write_seen_file(&two, &decoy).unwrap();
+        let (a, b) = (std::fs::read_to_string(&one).unwrap(), std::fs::read_to_string(&two).unwrap());
+        assert_eq!(a.len(), b.len(), "{a}\n{b}");
+        let list: Vec<String> = serde_json::from_str(&b).unwrap();
+        assert_eq!(list.len(), SEEN_MIN);
+        assert!(!b.contains(&real.vault_id) && !b.contains(&decoy.vault_id));
+        // The decoy's record is in; the real one survived unless the decoy's took its place (1 in 8: it has two more
+        // files, and the next save writes it back).
+        assert_eq!(newest_seen(&[two.clone()], &decoy.vault_id).unwrap().generation, 3);
+        write_seen_file(&two, &real).unwrap();
+        assert_eq!(newest_seen(&[two], &real.vault_id).unwrap().generation, 40);
+        cleanup(&s, &key);
+    }
+
+    #[test]
+    fn a_decoy_password_doesnt_pass_for_the_master_password() {
+        // Confirming the master password, or changing it, takes only the open vault's own password: the decoy's
+        // opens the file too, but another vault in it.
+        let (s, key) = state("decoy");
+        let mut v = Vault::create(b"real password", &KF, Kdf::TEST).unwrap();
+        v.create_decoy(b"decoy password").unwrap();
+        save(&s, &mut v).unwrap();
+        let bytes = std::fs::read(&s.path).unwrap();
+        assert!(is_own_password(&bytes, b"real password", &v));
+        assert!(!is_own_password(&bytes, b"decoy password", &v));
+        assert!(!is_own_password(&bytes, b"neither", &v));
+        let d = open(&bytes, b"decoy password").unwrap();
+        assert!(is_own_password(&bytes, b"decoy password", &d));
+        assert!(!is_own_password(&bytes, b"real password", &d));
         cleanup(&s, &key);
     }
 

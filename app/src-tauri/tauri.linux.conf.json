@@ -6,7 +6,7 @@
       "appimage"
     ],
     "category": "Utility",
-    "shortDescription": "Post-quantum password, notes and identity vault",
+    "shortDescription": "Quantum-resistant password, notes and identity vault",
     "linux": {
       "deb": {
         "depends": [

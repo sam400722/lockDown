@@ -1,6 +1,6 @@
-# Paranoid: specification (draft 8)
+# Paranoid: specification (draft 9)
 
-**Status: built on desktop (format version 3 since v0.3.0).** Key derivation (sections 3 and 4,
+**Status: built on desktop (format version 4, with decoy vaults, since v0.5.0).** Key derivation (sections 3 and 4,
 `core/src/paranoid.rs`), the seal (section 6, `core/src/cascade.rs`), the file format and the upgrades from v0.1 and
 v0.2 (sections 5 and 7, `core/src/lib.rs`, `core/src/legacy.rs`), and the desktop's key-file handling (7.2,
 `app/src-tauri/src/lib.rs`), and Android's (section 2: Keystore-held copy, `app/src-tauri/src/phone.rs`; built,
@@ -130,13 +130,28 @@ The vault key `VK` is random. Its two halves become the two roots for the body k
 `R'_b = HKDF-SHA3-512-Extract(same salt, VK[32..64])`, so here the combiner's keys are truly independent. As in v1, changing the password (or the key file) makes
 a **new `VK`** and re-encrypts everything (the rule added in commit `962da0b`).
 
-## 5. The file (format version 3)
+## 5. The file (format version 4)
 
 ```
-"LOCKDOWN" | version u8 = 3 | header length u32 LE | header JSON
-           | wrapped length u32 LE | sealed VK (section 6, with the KEK keys)
-           | sealed body (section 6, with the body keys)
+"LOCKDOWN" | version u8 = 4 | header length u32 LE | header JSON
+           | slot 0 | slot 1 | region 0 | region 1
 ```
+
+Every file has two **spaces**, each a slot and a region. A vault lives in one of them, picked at random when it is
+made; the other holds random bytes, or a decoy vault (7.5).
+
+- **Slot i** (fixed size, 72 + 196 bytes) = seal (section 6, with the KEK keys) of the 64-byte VK followed by the
+  length of the sealed body (u64 LE), authenticating everything before the slots, then `"slot"` and the byte i.
+- **Region i** = the sealed body (section 6, with the body keys), authenticating everything before the slots, then
+  `"body"`, the byte i and slot i; then random bytes to the region's size.
+- Both regions are the same size: the larger of the two sealed bodies, and at least 256 KiB plus the seal's
+  overhead (the 256 KiB size bucket holds about 800 logins). Regions only grow.
+
+Unlocking derives the KEK once and opens both slots, every time, whichever one succeeds. A slot that doesn't open
+gives "wrong password or key file". Each space authenticates only the header and itself, so saving one vault
+copies the other space unchanged without being able to read it, and swapping the spaces is caught (the index is
+authenticated). The header (settings and salts) is shared, so it never changes after the file is made: changing the
+master password keeps the salts and settings and replaces only the KEK and the VK.
 
 The key file on disk is the line `lockDown key file` and a newline, then the 32 secret bytes (50 bytes in all);
 the marker isn't secret and only lets the app say "that isn't a key file".
@@ -156,9 +171,10 @@ crafted vault or export can't make an unlock attempt run for minutes or exhaust 
 2 GiB and 8 GiB of memory-passes in all, scrypt at most 1 GiB of memory-passes (twice the desktop settings; found
 by fuzzing, see `core/fuzz`).
 
-**Older versions are read-only.** Version 2 (v0.2.0) is identical except that layers 1 and 2 of each seal
-authenticated only the bytes before the seal, not the seal's own head (6.3); a version 2 vault opens and is saved
-again as version 3 straight away, and version 2 exports still import. The v1 reader stays only to upgrade existing
+**Older versions are read-only.** Version 3 (v0.3.0 to v0.4.x) had one space: `wrapped length u32 LE | sealed VK |
+sealed body`, each sealed over everything before it. Version 2 (v0.2.0) is version 3 except that layers 1 and 2 of
+each seal authenticated only the bytes before the seal, not the seal's own head (6.3). Version 2 and 3 vaults open
+and are saved again as version 4 straight away, keeping their header; their exports still import. The v1 reader stays only to upgrade existing
 vaults and to import old exports (7.4). Neither older format has a writer. A vault changes version by being
 re-encrypted, never by editing it in place.
 
@@ -252,7 +268,44 @@ holding the file couldn't learn by trying a password themselves.
    copy that opens without the key file is left behind. Old v1 exports can still be imported; everything written
    afterwards is version 2.
 5. The `.bak` handling and the auto-lock work as in v1. Rollback protection checks the sealed save counter against
-   three records (next to the vault, in the local app data, next to the key file); see RESEARCH.md 5.
+   three records (next to the vault, in the local app data, next to the key file); see RESEARCH.md 5. Each record
+   is sealed under a key derived from the vault's id (which is only inside the vault), each record file holds at
+   least eight entries (the rest random filler of the same length), and the entries are shuffled on every write.
+6. **Decoy vaults** (added in draft 9). For when someone forces you to unlock lockDown. Tools > Decoy password asks
+   for the current master password, then a second password. That password, with the same key file, opens a new,
+   empty vault in the file's other space; the user then unlocks with it and adds a few believable logins. Under
+   pressure, the user gives the decoy password, and the person sees only the decoy vault. Every vault, the decoy
+   included, shows the same menu and the same screens.
+
+   **What makes it hold up:**
+   - A file with a decoy is the same size and layout as one without, and a seal is indistinguishable from random
+     bytes without its key (8.1), so nothing in the file says whether the other space is a vault.
+   - The vault goes into a random space, so the space's position says nothing.
+   - Unlocking opens both slots every time, so it takes as long whichever space opens.
+   - The regions' 256 KiB minimum gives most vaults files of the same size, so a small decoy in a big file doesn't
+     stand out.
+   - Every unlock saves the vault it opened, so the space that changed last (what comparing the vault with its
+     `.bak` shows) is always the one just opened, not one hiding behind it.
+   - The rollback records don't name vaults, and the number of entries doesn't change when a decoy is first opened:
+     its record takes a random entry's place. That entry is usually filler; if it was another vault's record, that
+     vault still has its other two record files, and the next save writes it back.
+   - The master-password checks (to show the key file, to change the password) take only the open vault's own
+     password: the decoy's opens the file but another vault in it, and is refused.
+
+   **Honest limits:**
+   - **More than one copy of the file gives it away.** Someone with copies from different times (backups, a
+     synced folder's history, a copy taken earlier) can see which space changes: the one in daily use changes
+     often, an unused one never. Using the decoy now and then helps, but doesn't remove this. VeraCrypt's hidden
+     volumes have the same limit.
+   - **It hides that a second vault exists, not that the feature does.** lockDown is open source, and anyone who
+     knows it can still demand "the other password". It gives deniability, not protection from that demand.
+   - **Setting a decoy replaces whatever is in the other space.** From inside a decoy, that is the real vault: the
+     app can't tell, by design. The warning says so.
+   - **A vault bigger than the minimum size makes the file bigger.** A decoy with three logins in a file sized for
+     two thousand would look odd. Regions never shrink.
+   - **The decoy has to be believable**: a few real-looking logins, used now and then.
+   - Outside the file, the operating system may keep traces of what was done in either vault (recent-files lists
+     of export dialogs, clipboard history).
 
 ## 8. Security argument (sketch; the full write-up is a deliverable)
 
@@ -411,6 +464,9 @@ v1 code stays untouched, and v1 files open exactly as before.
 
 ## Changes
 
+- **Draft 9** (2026-12-09): format version 4, with two spaces and decoy vaults (5, 7.6). Each space authenticates
+  only the header and itself; both slots are tried at every unlock; regions are at least 256 KiB. Password changes
+  keep the header's salts and settings. Rollback records are sealed, padded and shuffled. Every unlock saves.
 - **Draft 1** (2026-11-30): first complete draft.
 - **Draft 8** (2026-12-01): format version 3. Layers 1 and 2 authenticate the seal's head too, closing the
   Dodis–Katz-style gap that format 2 had when only an inner AEAD holds; 8.2 now has the argument. Threefish's tweak

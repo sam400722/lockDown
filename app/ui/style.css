@@ -36,7 +36,6 @@ body.mobile .window.app { border-radius: 0; }
 .bootMark { align-self: end; display: flex; align-items: center; gap: 16px; margin-bottom: 48px; }
 .wordmark { font-family: var(--brand); font-size: 44px; line-height: 1; color: #fff; letter-spacing: -0.5px; white-space: nowrap; }
 .wordmark b { font-weight: 700; }
-.wordmark sup { font-family: var(--title); font-size: 18px; font-weight: bold; color: #ff8f22; margin-left: 4px; vertical-align: 20px; letter-spacing: 0; }
 .bootBar { width: 168px; height: 20px; border: 2px solid #b2b2b2; border-radius: 4px; padding: 2px; overflow: hidden; position: relative; }
 .bootBar i { position: absolute; top: 2px; left: 0; width: 8px; height: 12px; border-radius: 2px;
   background: linear-gradient(#a4bdf7, #2d5be3 50%, #1b3fb3); animation: slide 2s linear infinite; }
@@ -124,12 +123,14 @@ button.tb:active { background: #e2dfd0; border-color: #9d9a88; }
 
 /* ------------------------------------------------------------------ the vault: task pane, list, detail */
 .explorer { flex: 1; min-height: 0; display: grid; grid-template-columns: 208px 1fr; }
-.taskpane { overflow-y: auto; padding: 12px; display: grid; align-content: start; gap: 12px;
+/* Rows are max-content: the panels clip their rounded corners (overflow: hidden), which would otherwise let the grid
+   squeeze the last one when the window is short, cutting its bottom link off. Now the pane scrolls instead. */
+.taskpane { overflow-y: auto; padding: 10px 12px; display: grid; align-content: start; grid-auto-rows: max-content; gap: 10px;
   background: linear-gradient(#7ba2e7, #6375d6); }
 .tp { border-radius: 3px 3px 0 0; overflow: hidden; }
 .tpHead { padding: 4px 12px; height: 24px; display: flex; align-items: center; font-weight: bold; color: #215dc6;
   background: linear-gradient(90deg, #fff, #c6d3f7); }
-.tpBody { display: grid; gap: 4px; padding: 8px 12px; background: #d6dff7; border: 1px solid #fff; border-top: 0; }
+.tpBody { display: grid; gap: 2px; padding: 8px 12px; background: #d6dff7; border: 1px solid #fff; border-top: 0; }
 .tpBody a { display: flex; align-items: center; gap: 8px; color: var(--link); text-decoration: none; padding: 2px 0; min-height: 20px; }
 .tpBody a:hover { text-decoration: underline; color: #428eff; }
 .tpBody a.on { font-weight: bold; color: #0c2f80; }

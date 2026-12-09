@@ -24,10 +24,10 @@
     <section id="boot" class="boot">
       <div class="bootMark">
         <span class="bootLogo" data-icon="lock" data-size="72"></span>
-        <div class="wordmark">lock<b>Down</b><sup>PQ</sup></div>
+        <div class="wordmark">lock<b>Down</b></div>
       </div>
       <div class="bootBar" role="progressbar" aria-label="Starting"><i></i><i></i><i></i></div>
-      <div class="bootFoot"><span>Post-quantum password vault</span><span>Argon2id + scrypt · AES-256 · XChaCha20 · Serpent · Threefish-1024</span></div>
+      <div class="bootFoot"><span>Quantum-resistant password vault</span><span>Argon2id + scrypt · AES-256 · XChaCha20 · Serpent · Threefish-1024</span></div>
     </section>
 
     <!-- Create / unlock: the welcome screen -->
@@ -36,7 +36,7 @@
       <div class="wMid">
         <div class="wLeft">
           <span class="wLogo" data-icon="lock" data-size="64"></span>
-          <div class="wordmark">lock<b>Down</b><sup>PQ</sup></div>
+          <div class="wordmark">lock<b>Down</b></div>
           <p id="lockHint"></p>
         </div>
         <div class="wDivider"></div>
@@ -134,6 +134,7 @@
             <div class="tpHead">Security</div>
             <div class="tpBody">
               <a href="#" id="tpPassword"><span data-icon="key"></span>Change master password</a>
+              <a href="#" id="tpDecoy"><span data-icon="lock"></span>Decoy password</a>
               <a href="#" id="tpKeyCopy"><span data-icon="keyfile"></span>Save a copy of the key file</a>
               <a href="#" id="tpWords"><span data-icon="note"></span>Recovery words</a>
               <a href="#" id="tpAliases"><span data-icon="at"></span>Email aliases</a>

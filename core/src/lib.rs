@@ -1,25 +1,33 @@
 //! lockDown's core: the vault file format, the items it holds, and moving them between devices.
 //! The desktop app and the Android app both run exactly this code.
 //!
-//! # File format (`.lockdown`, version 3: Paranoid), identical on every device. See PARANOID.md.
+//! # File format (`.lockdown`, version 4: Paranoid with two spaces), identical on every device. See PARANOID.md.
 //!
 //! ```text
-//! "LOCKDOWN" | version u8 = 3 | header length u32 LE | header JSON
-//!            | wrapped length u32 LE | sealed vault key | sealed body
+//! "LOCKDOWN" | version u8 = 4 | header length u32 LE | header JSON
+//!            | slot 0 | slot 1 | region 0 | region 1          (slots: fixed size; regions: equal size)
 //! ```
 //!
 //! * KEK roots  = Argon2id(password) and scrypt(password), each mixed with the key file   (paranoid.rs)
-//! * wrapped    = seal(KEK roots, everything before it, 64-byte random vault key)         (cascade.rs)
-//! * body       = seal(roots from the vault key, everything before it, padded JSON of the items)
+//! * slot i     = seal(KEK roots, header + "slot" + i, 64-byte random vault key + body length)   (cascade.rs)
+//! * region i   = seal(roots from the vault key, header + "body" + i + slot i, padded JSON of the items),
+//!                then random bytes to the region's size
+//!
+//! Every file has two spaces (a slot and its region), and a vault lives in one of them, picked at random when it's
+//! made. The other holds random bytes, or a decoy vault under a second password (PARANOID.md 7.6): seals look like
+//! random bytes, so nothing in the file says which. Unlocking derives the KEK once and tries both slots. Saving one
+//! vault copies the other space unchanged, since it can't be read without its own password.
 //!
 //! Every seal is four layers (AES-256-GCM-SIV from AWS-LC, XChaCha20-Poly1305, Serpent-256, Threefish-1024)
-//! under independent keys, plus a key commitment and an HMAC-SHA3-512. Every byte of the file is authenticated,
-//! including the header with all its settings, so a file can't be quietly downgraded. The body is padded to a
+//! under independent keys, plus a key commitment and an HMAC-SHA3-512. Every byte a vault depends on is
+//! authenticated, including the header with all its settings, so a file can't be quietly downgraded. (The other space
+//! can't be: it may be another vault. Changing it changes nothing in this one.) The body is padded to a
 //! size bucket so its length doesn't give away how many items it holds. An export is a vault file under its own
 //! password and the same key file, so the same code reads both.
 //!
-//! Paranoid is the only format the app writes. Version 2 (v0.2.0) differs only in what the seals' inner layers
-//! authenticate (cascade.rs, `Format`); it is read and re-saved as version 3. Version 1 (lockDown v0.1) is read by
+//! Paranoid is the only format the app writes. Version 3 (v0.2.1 to v0.4.x) had one space: `wrapped length u32 LE
+//! | sealed vault key | sealed body`, each sealed over everything before it. Version 2 (v0.2.0) is version 3 with
+//! different inner-layer authentication (cascade.rs, `Format`). Both are read and re-saved as version 4. Version 1 (lockDown v0.1) is read by
 //! `legacy.rs` only, to upgrade old vaults and import old exports.
 
 pub mod cascade;
@@ -30,6 +38,7 @@ pub mod paranoid;
 pub mod words;
 
 use base64::Engine as _;
+use chacha20poly1305::aead::Aead as _;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -43,9 +52,19 @@ use paranoid::{KdfSettings, Roots};
 
 pub(crate) const MAGIC: &[u8; 8] = b"LOCKDOWN";
 /// The version this code writes.
-const VERSION: u8 = 3;
+const VERSION: u8 = 4;
+/// v0.2.1 to v0.4.x: one space. Read, then re-saved as [`VERSION`].
+const VERSION_3: u8 = 3;
 /// v0.2.0's Paranoid files: read, then re-saved as [`VERSION`].
 const VERSION_2: u8 = 2;
+/// What a slot holds: the 64-byte vault key and the length of its sealed body (u64 LE).
+const SLOT_PLAIN: usize = 72;
+/// Size of a sealed slot.
+pub(crate) const SLOT: usize = SLOT_PLAIN + cascade::OVERHEAD;
+/// The smallest a region is: a sealed body of the 256 KiB size bucket, room for about 800 logins. Most vaults,
+/// decoys included, fit, so their files are all the same size, and a small decoy in a file sized for a big vault
+/// doesn't stand out (PARANOID.md 7.6).
+const MIN_REGION: usize = (256 << 10) + cascade::OVERHEAD;
 pub(crate) const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 
 /// The only layer list a version 2 or 3 file may name (PARANOID.md 5). Anything else is refused.
@@ -65,6 +84,9 @@ pub enum Error {
     /// old copy (with old passwords, or items you deleted).
     #[error("this vault file is older than the one last opened on this device (save {found}, expected {expected} or later); it may have been replaced with an old copy")]
     RolledBack { found: u64, expected: u64 },
+    /// The password would open both spaces of the file, so only one of them could ever be opened.
+    #[error("that password is already used in this vault file: choose a different one")]
+    PasswordInUse,
 }
 
 // ---------------------------------------------------------------------------------------------- items
@@ -177,6 +199,52 @@ pub struct Seen {
     pub generation: u64,
 }
 
+/// Length of a stored record: a 24-byte nonce, then the 8-byte save number sealed with XChaCha20-Poly1305.
+const RECORD_LEN: usize = 24 + 8 + 16;
+
+impl Seen {
+    /// This record as a device stores it: unreadable and unlinkable without the vault's id, which is only inside
+    /// the encrypted body. A list of plain ids would show how many vaults a device opens, and so give a decoy away
+    /// (PARANOID.md 7.6). Base64 of [`RECORD_LEN`] bytes, the same length as [`Seen::filler`].
+    pub fn seal(&self) -> String {
+        let mut nonce = [0u8; 24];
+        random_bytes(&mut nonce);
+        let ct = record_cipher(&self.vault_id)
+            .encrypt(&chacha20poly1305::XNonce::try_from(&nonce[..]).expect("24 bytes"), chacha20poly1305::aead::Payload {
+                msg: &self.generation.to_le_bytes(),
+                aad: b"lockDown seen record",
+            })
+            .expect("8 bytes always encrypt");
+        B64.encode([&nonce[..], &ct].concat())
+    }
+
+    /// The save number in `record` if it is vault `vault_id`'s, `None` for any other record or filler.
+    pub fn open(record: &str, vault_id: &str) -> Option<u64> {
+        let b = B64.decode(record).ok().filter(|b| b.len() == RECORD_LEN)?;
+        let pt = record_cipher(vault_id)
+            .decrypt(&chacha20poly1305::XNonce::try_from(&b[..24]).ok()?, chacha20poly1305::aead::Payload {
+                msg: &b[24..],
+                aad: b"lockDown seen record",
+            })
+            .ok()?;
+        Some(u64::from_le_bytes(pt.as_slice().try_into().ok()?))
+    }
+
+    /// A random record that opens for no vault, to pad a list so its length says nothing.
+    pub fn filler() -> String {
+        B64.encode(random_vec(RECORD_LEN))
+    }
+}
+
+fn record_cipher(vault_id: &str) -> chacha20poly1305::XChaCha20Poly1305 {
+    use chacha20poly1305::KeyInit as _;
+    let mut key = Zeroizing::new([0u8; 32]);
+    hkdf::Hkdf::<sha2::Sha512>::new(Some(b"lockDown seen record"), vault_id.as_bytes())
+        .expand(b"xchacha20-poly1305 key", key.as_mut())
+        .expect("32 bytes");
+    chacha20poly1305::XChaCha20Poly1305::new_from_slice(key.as_ref()).expect("32-byte key")
+}
+
 /// What an import changed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct MergeReport {
@@ -223,17 +291,17 @@ impl Kdf {
     pub const TEST: Kdf = Kdf { argon2: KdfParams::TEST, scrypt: ScryptParams::TEST };
 }
 
-/// The format version this code writes (3). [`file_version`] can also return 2 (v0.2.0, Paranoid, re-saved on
-/// open) or 1 (lockDown v0.1, which needs upgrading with a key file).
+/// The format version this code writes (4). [`file_version`] can also return 3 or 2 (Paranoid with one space,
+/// re-saved on open) or 1 (lockDown v0.1, which needs upgrading with a key file).
 pub const CURRENT_VERSION: u8 = VERSION;
 
-/// Which format a file is in: 3 (current), 2 (v0.2.0, Paranoid) or 1 (lockDown v0.1, which needs upgrading).
+/// Which format a file is in: 4 (current), 3 or 2 (Paranoid, one space) or 1 (lockDown v0.1, which needs upgrading).
 pub fn file_version(bytes: &[u8]) -> Result<u8, Error> {
     if bytes.len() < 9 || &bytes[..8] != MAGIC {
         return Err(Error::Format("missing LOCKDOWN marker"));
     }
     match bytes[8] {
-        legacy::VERSION | VERSION_2 | VERSION => Ok(bytes[8]),
+        legacy::VERSION | VERSION_2 | VERSION_3 | VERSION => Ok(bytes[8]),
         _ => Err(Error::Format("made by a newer version of lockDown")),
     }
 }
@@ -255,6 +323,11 @@ pub struct Vault {
     data: VaultData,
     /// Opened from an older file (v1, or without a vault id): save it soon so the upgrade sticks.
     needs_save: bool,
+    /// Which of the file's two spaces this vault lives in: 0 or 1.
+    space: usize,
+    /// The other space as it was read, its slot ([`SLOT`] bytes) then its region: random bytes, or a decoy vault this
+    /// one can't read. Written back unchanged on every save, only lengthened with random bytes when this vault grows.
+    other: Vec<u8>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -280,6 +353,30 @@ fn protect_roots(r: Roots) -> Protected {
     Protected::new(r.to_bytes().as_ref())
 }
 
+fn random_vec(n: usize) -> Vec<u8> {
+    let mut v = vec![0u8; n];
+    random_bytes(&mut v);
+    v
+}
+
+/// One of the two spaces, at random.
+fn random_space() -> usize {
+    let mut b = [0u8; 1];
+    random_bytes(&mut b);
+    (b[0] & 1) as usize
+}
+
+/// What slot `space` authenticates besides its own contents: the header, and which slot it is (so the two can't be
+/// swapped).
+fn slot_aad(header: &[u8], space: usize) -> Vec<u8> {
+    [header, b"slot", &[space as u8]].concat()
+}
+
+/// What region `space`'s body authenticates: the header, which region it is, and its own slot.
+fn body_aad(header: &[u8], space: usize, slot: &[u8]) -> Vec<u8> {
+    [header, b"body", &[space as u8], slot].concat()
+}
+
 impl Vault {
     /// A new, empty vault under `password` and `key_file`.
     pub fn create(password: &[u8], key_file: &[u8; KEY_FILE_LEN], kdf: Kdf) -> Result<Vault, Error> {
@@ -303,6 +400,8 @@ impl Vault {
             vault_key: random_vault_key(),
             data,
             needs_save: false,
+            space: random_space(),
+            other: random_vec(SLOT),
         })
     }
 
@@ -319,38 +418,80 @@ impl Vault {
             v.needs_save = true;
             return Ok(v);
         }
-        let f = parse(bytes)?;
-        let kek = Roots::from_password(
-            password,
-            key_file,
-            KdfSettings { argon2: &f.kdf.argon2, salt_a: &f.salt_a, scrypt: &f.kdf.scrypt, salt_b: &f.salt_b },
-        )?;
+        if file_version(bytes)? == VERSION {
+            return Vault::open_v4(bytes, password, key_file);
+        }
+        let f = parse_v3(bytes)?;
+        let kek = Roots::from_password(password, key_file, f.head.settings())?;
         let vk = cascade::open(&kek, f.wrap_aad, f.wrapped, f.format)?;
         let vault_key: Zeroizing<[u8; 64]> = Zeroizing::new(vk.as_slice().try_into().map_err(|_| Error::Tampered)?);
         let padded = cascade::open(&Roots::from_vault_key(&vault_key), f.body_aad, f.body, f.format)?;
-        let mut data = unpad(&padded)?;
-        drop(padded); // the plaintext body is wiped here; from now on passwords exist only sealed
-        seal_all(&mut data);
-        let missing_id = data.vault_id.is_empty();
-        if missing_id {
+        // A version 2 or 3 file has one space: the vault goes into a random one of version 4's two, and is saved
+        // again straight away.
+        let mut v = Vault::opened(&f.head, key_file, kek, &vault_key, &padded, random_space(), random_vec(SLOT))?;
+        v.needs_save = true;
+        Ok(v)
+    }
+
+    /// Opens a version 4 file: whichever space the password opens.
+    fn open_v4(bytes: &[u8], password: &[u8], key_file: &[u8; KEY_FILE_LEN]) -> Result<Vault, Error> {
+        let f = parse_v4(bytes)?;
+        let kek = Roots::from_password(password, key_file, f.head.settings())?;
+        // Both slots are tried every time, so how long unlocking takes doesn't say which space opened.
+        let tries = [0, 1].map(|i| cascade::open(&kek, &slot_aad(f.header, i), f.slots[i], cascade::Format::V3));
+        let space = match &tries {
+            [Ok(_), _] => 0,
+            [_, Ok(_)] => 1,
+            [Err(Error::Tampered), _] | [_, Err(Error::Tampered)] => return Err(Error::Tampered),
+            _ => return Err(Error::WrongKey),
+        };
+        let slot = tries[space].as_ref().map_err(|_| Error::Tampered)?;
+        let vault_key: Zeroizing<[u8; 64]> = Zeroizing::new(slot[..64].try_into().map_err(|_| Error::Tampered)?);
+        let body_len = u64::from_le_bytes(slot[64..SLOT_PLAIN].try_into().map_err(|_| Error::Tampered)?) as usize;
+        let body = f.regions[space].get(..body_len).ok_or(Error::Tampered)?;
+        let aad = body_aad(f.header, space, f.slots[space]);
+        let padded = cascade::open(&Roots::from_vault_key(&vault_key), &aad, body, cascade::Format::V3)?;
+        let other = [f.slots[1 - space], f.regions[1 - space]].concat();
+        Vault::opened(&f.head, key_file, kek, &vault_key, &padded, space, other)
+    }
+
+    /// The unlocked vault from a decrypted body.
+    fn opened(
+        head: &Head,
+        key_file: &[u8; KEY_FILE_LEN],
+        kek: Roots,
+        vault_key: &[u8; 64],
+        padded: &[u8],
+        space: usize,
+        other: Vec<u8>,
+    ) -> Result<Vault, Error> {
+        let mut data = unpad(padded)?;
+        seal_all(&mut data); // from now on passwords exist only sealed; the caller wipes the plaintext body
+        let needs_save = data.vault_id.is_empty();
+        if needs_save {
             data.vault_id = new_id();
         }
-        // A version 2 file is saved again straight away, so it becomes version 3.
-        let needs_save = missing_id || f.format != cascade::Format::V3;
         Ok(Vault {
-            kdf: f.kdf,
-            salt_a: f.salt_a,
-            salt_b: f.salt_b,
+            kdf: head.kdf,
+            salt_a: head.salt_a,
+            salt_b: head.salt_b,
             key_file: Protected::new(key_file),
             kek: protect_roots(kek),
-            vault_key: Protected::new(vault_key.as_ref()),
+            vault_key: Protected::new(vault_key),
             data,
             needs_save,
+            space,
+            other,
         })
     }
 
-    /// The encrypted file, ready to write to disk. Fresh nonces every time.
-    pub fn to_bytes(&self) -> Vec<u8> {
+    fn settings(&self) -> KdfSettings<'_> {
+        KdfSettings { argon2: &self.kdf.argon2, salt_a: &self.salt_a, scrypt: &self.kdf.scrypt, salt_b: &self.salt_b }
+    }
+
+    /// Everything before the slots: marker, version and the header. Both spaces authenticate it, so it never changes
+    /// once a file is made: the settings and salts stay with the file, whichever vault saves it.
+    fn header_bytes(&self) -> Vec<u8> {
         let header = Header {
             mode: "paranoid".into(),
             layers: LAYERS.iter().map(|s| s.to_string()).collect(),
@@ -367,14 +508,44 @@ impl Vault {
         out.push(VERSION);
         out.extend_from_slice(&(header.len() as u32).to_le_bytes());
         out.extend_from_slice(&header);
+        out
+    }
+
+    /// The encrypted file, ready to write to disk. Fresh nonces every time.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.write().0
+    }
+
+    /// The file, and the other space as written (lengthened if this vault's body outgrew the regions).
+    fn write(&self) -> (Vec<u8>, Vec<u8>) {
+        let header = self.header_bytes();
         // The keys and the passwords are decrypted only for this, and wiped as they go out of scope.
         let vault_key = self.vault_key.open_array::<64>();
-        let wrapped = cascade::seal(&Roots::from_bytes(&self.kek.open_array()), &out, vault_key.as_ref());
-        out.extend_from_slice(&(wrapped.len() as u32).to_le_bytes());
-        out.extend_from_slice(&wrapped);
-        let body = cascade::seal(&Roots::from_vault_key(&vault_key), &out, &pad(&self.plain_data()));
-        out.extend_from_slice(&body);
-        out
+        let padded = pad(&self.plain_data());
+        let body_len = padded.len() + cascade::OVERHEAD;
+        let mut slot_plain = Zeroizing::new([0u8; SLOT_PLAIN]);
+        slot_plain[..64].copy_from_slice(vault_key.as_ref());
+        slot_plain[64..].copy_from_slice(&(body_len as u64).to_le_bytes());
+        let slot = cascade::seal(&Roots::from_bytes(&self.kek.open_array()), &slot_aad(&header, self.space), slot_plain.as_ref());
+        let body = cascade::seal(&Roots::from_vault_key(&vault_key), &body_aad(&header, self.space, &slot), &padded);
+        debug_assert_eq!((slot.len(), body.len()), (SLOT, body_len));
+
+        // Both regions are as long as the longer of the two bodies. Regions only ever grow: the other one may hold a
+        // vault whose length this one can't know.
+        let mut other = self.other.clone();
+        let region = (other.len() - SLOT).max(body.len()).max(MIN_REGION);
+        other.extend(random_vec(SLOT + region - other.len()));
+        let mut mine = slot;
+        mine.extend_from_slice(&body);
+        mine.extend(random_vec(SLOT + region - mine.len()));
+
+        let (first, second) = if self.space == 0 { (&mine, &other) } else { (&other, &mine) };
+        let mut out = header;
+        out.extend_from_slice(&first[..SLOT]);
+        out.extend_from_slice(&second[..SLOT]);
+        out.extend_from_slice(&first[SLOT..]);
+        out.extend_from_slice(&second[SLOT..]);
+        (out, other)
     }
 
     /// The items with every password decrypted, for writing the file. Wiped when dropped.
@@ -388,17 +559,18 @@ impl Vault {
         d
     }
 
-    /// Tests only: the file as v0.2.0 wrote it (version 2), to test reading and upgrading it.
+    /// Tests only: the file as v0.2.0 (version 2) or v0.2.1 to v0.4.x (version 3) wrote it, with one space, to
+    /// test reading and upgrading it.
     #[cfg(test)]
-    pub(crate) fn to_bytes_v2(&self) -> Vec<u8> {
-        let mut out = self.to_bytes();
-        out.truncate(read_u32(&out, 9).unwrap() + 13);
-        out[8] = VERSION_2;
+    pub(crate) fn to_bytes_old(&self, version: u8) -> Vec<u8> {
+        let seal = if version == VERSION_2 { cascade::seal_v2 } else { cascade::seal };
+        let mut out = self.header_bytes();
+        out[8] = version;
         let vault_key = self.vault_key.open_array::<64>();
-        let wrapped = cascade::seal_v2(&Roots::from_bytes(&self.kek.open_array()), &out, vault_key.as_ref());
+        let wrapped = seal(&Roots::from_bytes(&self.kek.open_array()), &out, vault_key.as_ref());
         out.extend_from_slice(&(wrapped.len() as u32).to_le_bytes());
         out.extend_from_slice(&wrapped);
-        let body = cascade::seal_v2(&Roots::from_vault_key(&vault_key), &out, &pad(&self.plain_data()));
+        let body = seal(&Roots::from_vault_key(&vault_key), &out, &pad(&self.plain_data()));
         out.extend_from_slice(&body);
         out
     }
@@ -407,7 +579,44 @@ impl Vault {
     pub fn next_bytes(&mut self) -> Vec<u8> {
         self.data.generation += 1;
         self.needs_save = false;
-        self.to_bytes()
+        let (bytes, other) = self.write();
+        self.other = other;
+        bytes
+    }
+
+    /// Puts a new, empty vault under `password` into the file's other space: a decoy (PARANOID.md 7.6). It has the
+    /// same key file, settings and salts (the header is shared), its own random vault key, id and items. Whatever
+    /// the other space held is replaced: random bytes, an earlier decoy, or (from inside a decoy) the vault it was
+    /// a decoy for. Nothing in this vault can tell which, by design. Saved with this vault's next save.
+    pub fn create_decoy(&mut self, password: &[u8]) -> Result<(), Error> {
+        let kek = Roots::from_password(password, &self.key_file(), self.settings())?;
+        if kek.to_bytes().as_ref() == self.kek.open_array::<128>().as_ref() {
+            return Err(Error::PasswordInUse);
+        }
+        let mut data = VaultData::default();
+        data.vault_id = new_id();
+        let (mine, _) = self.write();
+        let decoy = Vault {
+            kdf: self.kdf,
+            salt_a: self.salt_a,
+            salt_b: self.salt_b,
+            key_file: Protected::new(self.key_file().as_ref()),
+            kek: protect_roots(kek),
+            vault_key: random_vault_key(),
+            data,
+            needs_save: false,
+            space: 1 - self.space,
+            other: space_of(&mine, self.space)?,
+        };
+        let (theirs, _) = decoy.write();
+        self.other = space_of(&theirs, decoy.space)?;
+        Ok(())
+    }
+
+    /// Whether `kek` opens the other space's slot.
+    fn opens_other(&self, kek: &Roots) -> bool {
+        let header = self.header_bytes();
+        cascade::open(kek, &slot_aad(&header, 1 - self.space), &self.other[..SLOT], cascade::Format::V3).is_ok()
     }
 
     pub fn kdf(&self) -> Kdf {
@@ -444,17 +653,17 @@ impl Vault {
         }
     }
 
-    /// New master password (and optionally new settings). Also replaces the vault key with a fresh random one, so
-    /// the next save re-encrypts everything under keys that have nothing to do with the old ones: someone who
-    /// ever got hold of the old vault key (or the old password) can't read anything saved after the change.
-    /// The key file stays the same.
-    pub fn change_password(&mut self, new_password: &[u8], kdf: Kdf) -> Result<(), Error> {
-        let (salt_a, salt_b) = (new_salt(), new_salt());
-        let s = KdfSettings { argon2: &kdf.argon2, salt_a: &salt_a, scrypt: &kdf.scrypt, salt_b: &salt_b };
-        self.kek = protect_roots(Roots::from_password(new_password, &self.key_file(), s)?);
-        self.salt_a = salt_a;
-        self.salt_b = salt_b;
-        self.kdf = kdf;
+    /// New master password. Also replaces the vault key with a fresh random one, so the next save re-encrypts
+    /// everything under keys that have nothing to do with the old ones: someone who ever got hold of the old vault key
+    /// (or the old password) can't read anything saved after the change. The key file stays the same, and so do the
+    /// settings and salts: they're in the header both spaces share, and changing them would lock out a decoy (or the
+    /// vault a decoy hides). A password that would also open the other space is refused.
+    pub fn change_password(&mut self, new_password: &[u8]) -> Result<(), Error> {
+        let kek = Roots::from_password(new_password, &self.key_file(), self.settings())?;
+        if self.opens_other(&kek) {
+            return Err(Error::PasswordInUse);
+        }
+        self.kek = protect_roots(kek);
         self.vault_key = random_vault_key(); // the old key is wiped as it's dropped
         Ok(())
     }
@@ -608,11 +817,23 @@ impl Vault {
 
 // ---------------------------------------------------------------------------------------------- parsing & padding
 
-struct Parsed<'a> {
-    format: cascade::Format,
+/// A file's header, checked.
+struct Head {
     kdf: Kdf,
     salt_a: [u8; 32],
     salt_b: [u8; 32],
+}
+
+impl Head {
+    fn settings(&self) -> KdfSettings<'_> {
+        KdfSettings { argon2: &self.kdf.argon2, salt_a: &self.salt_a, scrypt: &self.kdf.scrypt, salt_b: &self.salt_b }
+    }
+}
+
+/// A version 2 or 3 file: one space.
+struct Parsed<'a> {
+    format: cascade::Format,
+    head: Head,
     wrap_aad: &'a [u8],
     wrapped: &'a [u8],
     body_aad: &'a [u8],
@@ -629,14 +850,10 @@ fn salt(s: &str) -> Result<[u8; 32], Error> {
     B64.decode(s).ok().and_then(|s| s.try_into().ok()).ok_or(Error::Format("bad salt"))
 }
 
-/// Reads a version 2 or 3 file's layout and header, refusing anything that isn't exactly Paranoid as specified:
-/// other layers, LD-1, another factor, or unreasonable settings (PARANOID.md 5). Cheap: runs before the KDFs.
-fn parse(b: &[u8]) -> Result<Parsed<'_>, Error> {
-    let format = match file_version(b)? {
-        VERSION => cascade::Format::V3,
-        VERSION_2 => cascade::Format::V2,
-        _ => return Err(Error::Format("not a Paranoid lockDown file")),
-    };
+/// Reads a Paranoid file's header, refusing anything that isn't exactly Paranoid as specified: other layers,
+/// LD-1, another factor, or unreasonable settings (PARANOID.md 5). Cheap: runs before the KDFs. Returns it and
+/// where it ends.
+fn parse_head(b: &[u8]) -> Result<(Head, usize), Error> {
     let hlen = read_u32(b, 9)?;
     let hend = 13usize.checked_add(hlen).filter(|&e| e <= b.len() && hlen <= 4096).ok_or(Error::Format("bad header"))?;
     let h: Header = serde_json::from_slice(&b[13..hend]).map_err(|_| Error::Format("bad header"))?;
@@ -645,18 +862,53 @@ fn parse(b: &[u8]) -> Result<Parsed<'_>, Error> {
     }
     h.argon2.check()?;
     h.scrypt.check()?;
+    Ok((Head { kdf: Kdf { argon2: h.argon2, scrypt: h.scrypt }, salt_a: salt(&h.salt_a)?, salt_b: salt(&h.salt_b)? }, hend))
+}
+
+/// A version 2 or 3 file's layout.
+fn parse_v3(b: &[u8]) -> Result<Parsed<'_>, Error> {
+    let format = match file_version(b)? {
+        VERSION_3 => cascade::Format::V3,
+        VERSION_2 => cascade::Format::V2,
+        _ => return Err(Error::Format("not a Paranoid lockDown file")),
+    };
+    let (head, hend) = parse_head(b)?;
     let wlen = read_u32(b, hend)?;
     let wend = (hend + 4).checked_add(wlen).filter(|&e| e <= b.len()).ok_or(Error::Format("file is cut short"))?;
     Ok(Parsed {
         format,
-        kdf: Kdf { argon2: h.argon2, scrypt: h.scrypt },
-        salt_a: salt(&h.salt_a)?,
-        salt_b: salt(&h.salt_b)?,
+        head,
         wrap_aad: &b[..hend],
         wrapped: &b[hend + 4..wend],
         body_aad: &b[..wend],
         body: &b[wend..],
     })
+}
+
+/// A version 4 file: the header, then two slots and two regions of equal size.
+struct Parsed4<'a> {
+    head: Head,
+    /// Everything before the slots.
+    header: &'a [u8],
+    slots: [&'a [u8]; 2],
+    regions: [&'a [u8]; 2],
+}
+
+fn parse_v4(b: &[u8]) -> Result<Parsed4<'_>, Error> {
+    if file_version(b)? != VERSION {
+        return Err(Error::Format("not a version 4 lockDown file"));
+    }
+    let (head, hend) = parse_head(b)?;
+    let rest = b.len().checked_sub(hend + 2 * SLOT).filter(|&r| r > 0 && r % 2 == 0).ok_or(Error::Format("file is cut short"))?;
+    let (s0, s1, r0) = (hend, hend + SLOT, hend + 2 * SLOT);
+    let r1 = r0 + rest / 2;
+    Ok(Parsed4 { head, header: &b[..hend], slots: [&b[s0..s1], &b[s1..r0]], regions: [&b[r0..r1], &b[r1..]] })
+}
+
+/// One space of a version 4 file, its slot then its region, as [`Vault::other`] holds it.
+fn space_of(b: &[u8], space: usize) -> Result<Vec<u8>, Error> {
+    let f = parse_v4(b)?;
+    Ok([f.slots[space], f.regions[space]].concat())
 }
 
 /// JSON of the items, prefixed with its length and zero-padded to a size bucket: powers of two from 4 KiB to

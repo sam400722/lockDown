@@ -1016,9 +1016,26 @@ async function doChangePassword() {
   catch (e) { toast(String(e), 5000); }
 }
 
+// A decoy password opens a second vault in the same file (PARANOID.md 7.6). Every vault shows this, the decoy too:
+// nothing on screen may differ between the two.
+async function doDecoyPassword() {
+  if (!(await ask("A decoy password opens a second vault in the same file. If someone forces you to unlock lockDown, " +
+    "give them the decoy password: they see only the decoy vault, and nothing in the file shows there's another one. " +
+    "It replaces whatever is in the file's second space: a decoy set before, or, from inside a decoy, the vault it hides. " +
+    "Afterwards, lock lockDown, unlock with the decoy password and add a few believable logins.",
+    { title: "Decoy password", yes: "Set a decoy password", no: "Cancel" }))) return;
+  const cur = await askPassword("Current master password", "The password you unlocked with.", false); if (cur == null) return;
+  const decoy = await askPassword("Decoy password", "Different from your master password. You need the same key file with it.", true);
+  if (!decoy) return clearSlot(cur);
+  toast("Encrypting…", 10000);
+  try { await invoke("set_decoy_password", { currentSlot: cur, decoySlot: decoy }); toast("Decoy password set. Lock, unlock with it, and add a few believable logins.", 6000); }
+  catch (e) { toast(String(e), 5000); }
+}
+
 $("tpExport").addEventListener("click", (e) => { e.preventDefault(); doExport(); });
 $("tpImport").addEventListener("click", (e) => { e.preventDefault(); doImport(); });
 $("tpPassword").addEventListener("click", (e) => { e.preventDefault(); doChangePassword(); });
+$("tpDecoy").addEventListener("click", (e) => { e.preventDefault(); doDecoyPassword(); });
 $("tpLock").addEventListener("click", (e) => { e.preventDefault(); lockNow(); });
 $("tpKeyCopy").addEventListener("click", (e) => { e.preventDefault(); saveKeyFileCopy(); });
 $("tpWords").addEventListener("click", (e) => { e.preventDefault(); showRecoveryWords(); });
@@ -1047,6 +1064,7 @@ $("settingsBtn").addEventListener("click", () => modal("Tools",
     h("button", { onclick: () => { closeModal(); doExport(); } }, icon("export", 32), "Export to a file, for another device"),
     h("button", { onclick: () => { closeModal(); doImport(); } }, icon("import", 32), "Import a file"),
     h("button", { onclick: () => { closeModal(); doChangePassword(); } }, icon("key", 32), "Change master password"),
+    h("button", { onclick: () => { closeModal(); doDecoyPassword(); } }, icon("lock", 32), "Set a decoy password, for when you're forced to unlock"),
     h("button", { onclick: () => { closeModal(); saveKeyFileCopy(); } }, icon("keyfile", 32), "Save a copy of the key file"),
     h("button", { onclick: () => { closeModal(); showRecoveryWords(); } }, icon("note", 32), "Show recovery words (the key file on paper)")),
   h("p", { class: "note", text:
