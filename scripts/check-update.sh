@@ -26,7 +26,7 @@ else
     # lockDown --version prints "lockDown X.Y.Z" and exits before anything else starts.
     mine=$(clean "$("$bin" --version 2>/dev/null | sed -n 's/^lockDown //p' | head -n 1)")
     if [ -z "$mine" ]; then
-        echo "$bin didn't say its version (lockDown before 0.4.1 can't). Run this again with the version you have." >&2
+        echo "$bin didn't say its version (lockDown before 0.5.0 can't). Run this again with the version you have." >&2
         exit 2
     fi
 fi

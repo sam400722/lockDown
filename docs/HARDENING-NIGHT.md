@@ -76,7 +76,7 @@ reports these.
 ## Still yours to do
 
 - Pick which commits go to `main`.
-- `./run.sh sign` on rebuilt 0.4.1 packages, then tell me before a release goes up.
+- `./run.sh sign` on rebuilt 0.5.0 packages, then tell me before a release goes up.
 
 ## The Windows-written Linux code, tested on Linux (5 December 2026)
 

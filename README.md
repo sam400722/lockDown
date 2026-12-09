@@ -11,16 +11,16 @@ More in [Look](#look).
 
 ## Install
 
-Download from [Releases](https://github.com/sam400722/lockDown/releases). From v0.4.1, check the download first
+Download from [Releases](https://github.com/sam400722/lockDown/releases). From v0.5.0, check the download first
 (see [Verifying a download](#verifying-a-download)).
 
 | System | Latest | File | How |
 |---|---|---|---|
-| Debian, Ubuntu, Mint | 0.4.1 | `lockDown_0.4.1_amd64.deb` | `sudo apt install ./lockDown_0.4.1_amd64.deb` |
-| Fedora, openSUSE | 0.4.1 | `lockDown-0.4.1-1.x86_64.rpm` | `sudo dnf install ./lockDown-0.4.1-1.x86_64.rpm` |
-| Any Linux (Arch too) | 0.4.1 | `lockDown_0.4.1_amd64.AppImage` | `chmod +x lockDown_0.4.1_amd64.AppImage`, then run it |
-| Windows 10/11 | 0.4.0 | `lockDown_0.4.0_x64-setup.exe` | Run it. It isn't code-signed, so SmartScreen warns: *More info > Run anyway* |
-| Android 7+ | 0.4.0 | `lockdown-0.4.0.apk` | Open it on the phone and allow installing from that app. Not yet tested on a real phone |
+| Debian, Ubuntu, Mint | 0.5.0 | `lockDown_0.5.0_amd64.deb` | `sudo apt install ./lockDown_0.5.0_amd64.deb` |
+| Fedora, openSUSE | 0.5.0 | `lockDown-0.5.0-1.x86_64.rpm` | `sudo dnf install ./lockDown-0.5.0-1.x86_64.rpm` |
+| Any Linux (Arch too) | 0.5.0 | `lockDown_0.5.0_amd64.AppImage` | `chmod +x lockDown_0.5.0_amd64.AppImage`, then run it |
+| Windows 10/11 | 0.5.0 | `lockDown_0.5.0_x64-setup.exe` | Run it. It isn't code-signed, so SmartScreen warns: *More info > Run anyway* |
+| Android 7+ | 0.5.0 | `lockdown-0.5.0.apk` | Open it on the phone and allow installing from that app. Not yet tested on a real phone |
 
 There's no macOS build. Vaults move between systems with **Export** / **Import**, or by copying the vault and the key file.
 
@@ -63,7 +63,7 @@ That's the same reason as `install-system` on Linux. For you only, it goes in yo
 
 **Android:** see [Build](#build) (JDK 21, Android SDK 36+, NDK 30, Tauri CLI 2).
 
-## What works today (v0.4, desktop)
+## What works today (v0.5, desktop)
 
 - **Paranoid, always on** ([PARANOID.md](PARANOID.md)): master password **and a key file**. The password goes
   through **Argon2id** (1 GiB) and **scrypt** (512 MiB), both mixed with the key file; every key is derived twice,
@@ -279,7 +279,7 @@ be recovered: that's deliberate.
 
 lockDown never goes online, so it can't tell you about a new version itself. A small script does, only when you run
 it: it asks GitHub for the list of releases and compares the newest version number with yours. It downloads and
-installs nothing. From v0.4.1 the installers include it, and each release has it as a download too.
+installs nothing. From v0.5.0 the installers include it, and each release has it as a download too.
 
 - **Windows:** `powershell -ExecutionPolicy Bypass -File check-update.ps1` (in the folder lockDown is installed in)
 - **Linux:** `sh /usr/lib/lockDown/check-update.sh`, or `sh check-update.sh ~/path/to/lockDown.AppImage`
@@ -287,7 +287,7 @@ installs nothing. From v0.4.1 the installers include it, and each release has it
 
 ## Verifying a download
 
-Releases from v0.4.1 on are signed with [minisign](https://jedisct1.github.io/minisign/). Each package has a
+Releases from v0.5.0 on are signed with [minisign](https://jedisct1.github.io/minisign/). Each package has a
 `.minisig` file next to it. The signing key never touches GitHub, so a release swapped by someone who got into the
 GitHub account won't pass this check. The public key (also in [`minisign.pub`](minisign.pub)):
 
@@ -302,14 +302,14 @@ RWS2MZMMrRBPYlJ+jpM23W2Loiwi1Vwia2CaHzCmglsLX4AmWAv2GbaT
 - **Linux:** `sh verify-download.sh` (or `sh verify-download.sh <file>`). Uses minisign if you have it, otherwise
   OpenSSL 3.
 
-It says **OK** or **NOT OK**. A script downloaded next to a swapped release could be swapped too, so from v0.4.1 the
+It says **OK** or **NOT OK**. A script downloaded next to a swapped release could be swapped too, so from v0.5.0 the
 installers also put a copy beside lockDown (the install folder on Windows, `/usr/lib/lockDown/` on Linux): once you
 have a genuine lockDown, check later downloads with that copy.
 
 **By hand,** with minisign installed:
 
 ```
-minisign -Vm lockDown_0.4.1_amd64.AppImage -P RWS2MZMMrRBPYlJ+jpM23W2Loiwi1Vwia2CaHzCmglsLX4AmWAv2GbaT
+minisign -Vm lockDown_0.5.0_amd64.AppImage -P RWS2MZMMrRBPYlJ+jpM23W2Loiwi1Vwia2CaHzCmglsLX4AmWAv2GbaT
 ```
 
 `Signature and comment signature verified` means it's genuine; anything else means don't run it. This key will

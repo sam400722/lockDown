@@ -3,7 +3,7 @@
 # It reads files and nothing else: no internet, nothing installed, nothing changed.
 #
 #   sh verify-download.sh                                  # the newest lockDown download here or in ~/Downloads
-#   sh verify-download.sh lockDown_0.4.1_amd64.AppImage    # a file you name
+#   sh verify-download.sh lockDown_0.5.0_amd64.AppImage    # a file you name
 #
 # Uses minisign if it's installed, otherwise OpenSSL 3 (on nearly every Linux already).
 

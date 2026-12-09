@@ -1363,7 +1363,7 @@ async fn import_vault(app: AppHandle, path: String, password_slot: String) -> Re
 
 /// Settings. The one there is lives in the encrypted vault, not in a file next to it (core `allow_screenshots`): a
 /// settings file can be edited by any program running as the user, which would switch screenshot protection off
-/// behind the user's back. (Versions up to 0.4.1 kept it in `settings.json`; that file is now ignored.)
+/// behind the user's back. (Versions up to 0.4.0 kept it in `settings.json`; that file is now ignored.)
 #[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct Settings {
@@ -1434,7 +1434,7 @@ fn own_page_on(url: &tauri::Url, http_host: bool) -> bool {
 /// on disk between runs. That matters because WebView2 otherwise saves the compiled form of lockDown's own script
 /// (`Code Cache`) in a folder any program running as the user can write to, and loads it back next start without
 /// checking it against the script: a changed one would run in the page, with the page's access to the vault's
-/// commands. Versions up to 0.4.1 left such a profile behind; this removes it (best effort) so nothing stale stays.
+/// commands. Versions up to 0.4.0 left such a profile behind; this removes it (best effort) so nothing stale stays.
 #[cfg(windows)]
 fn drop_stale_web_profile() {
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
