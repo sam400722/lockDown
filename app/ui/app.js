@@ -226,6 +226,7 @@ async function showLock() {
   $("injectWarn").classList.toggle("hidden", !st.injected);
   $("ptraceWarn").classList.toggle("hidden", !st.ptraceOpen || localStorage.getItem("ptraceWarnHidden") === "1");
   showReadersWarn();
+  showBaitWarn();
   keyFilePath = st.keyFile || null;
   setTitle(creating ? "New vault" : mode === "upgrade" ? "Upgrade" : "Locked");
   $("pw2Row").classList.toggle("hidden", !creating);
@@ -1065,6 +1066,7 @@ $("settingsBtn").addEventListener("click", () => modal("Tools",
     h("button", { onclick: () => { closeModal(); doImport(); } }, icon("import", 32), "Import a file"),
     h("button", { onclick: () => { closeModal(); doChangePassword(); } }, icon("key", 32), "Change master password"),
     h("button", { onclick: () => { closeModal(); doDecoyPassword(); } }, icon("lock", 32), "Set a decoy password, for when you're forced to unlock"),
+    st.mobile ? null : h("button", { onclick: () => { closeModal(); doBait(); } }, icon("warning", 32), "Bait files, to catch password stealers"),
     h("button", { onclick: () => { closeModal(); saveKeyFileCopy(); } }, icon("keyfile", 32), "Save a copy of the key file"),
     h("button", { onclick: () => { closeModal(); showRecoveryWords(); } }, icon("note", 32), "Show recovery words (the key file on paper)")),
   h("p", { class: "note", text:
@@ -1072,6 +1074,158 @@ $("settingsBtn").addEventListener("click", () => modal("Tools",
     "and every key is made twice, from SHA-2 and from SHA-3. Everything is then sealed in four layers of unrelated design, " +
     "AES-256 (from a separate C library), XChaCha20, Serpent and Threefish-1024, each with its own key, plus a tamper check " +
     "over the whole file. All symmetric, so quantum attacks on RSA and elliptic curves don't apply. Names, notes and sizes are hidden too." })));
+
+// ------------------------------------------------------------------ bait files (bait.rs)
+// Fake password files where password stealers look. If another program opens one, Rust locks the vault and the
+// lock screen says so, with the program and what it's connected to when that could be seen.
+const BAIT_WHAT = { opened: "opened", read: "read", changed: "written to", missing: "deleted or moved" };
+function when(secs) { return new Date(secs * 1000).toLocaleString(); }
+function baseName(p) { return p.split(/[\\/]/).pop(); }
+
+/** One program, as lockDown saw it: where it lives, whether it's still running, what it's connected to. */
+function baitProgram(p) {
+  const conns = p.connections || [];
+  const out = conns.filter((c) => c.outside), local = conns.filter((c) => !c.outside);
+  return h("li", {},
+    h("code", { text: p.path }), ` (process ${p.pid}, ${p.running ? "still running" : "no longer running"})`, h("br"),
+    p.protected ? "In a protected folder: only an administrator can put programs there."
+      : "In a folder any program can write to, where malware usually runs from.",
+    out.length ? [h("br"), h("span", { class: "outside", text: `Connected to the internet: ${out.map((c) => c.address).join(", ")}` })] : null,
+    !out.length && local.length ? [h("br"), `Connected only to this computer or the local network (${local.map((c) => c.address).join(", ")}).`] : null,
+    !conns.length && p.running ? [h("br"), "No open connections when lockDown looked."] : null);
+}
+
+/** What happened to one bait file, in full. */
+function baitDetails(a) {
+  const kids = [h("p", {}, h("b", { text: baseName(a.file) }), ` was ${BAIT_WHAT[a.what]} at ${when(a.at)}.`),
+    h("p", { class: "note", text: a.file })];
+  if (a.program) {
+    kids.push(h("p", { text: a.known ? `By ${a.known}:` : "By this program:" }), h("ul", {}, baitProgram(a.program)));
+  } else if (a.suspects.length) {
+    kids.push(h("p", { text: "lockDown couldn't see which program it was (it was too quick). These started in the 90 seconds before, so one of them probably did it:" }),
+      h("ul", {}, a.suspects.map(baitProgram)));
+  } else if (a.what !== "missing") {
+    kids.push(h("p", { text: a.by.length === 1 && a.by[0] === "timestamp"
+      ? "lockDown wasn't watching at that moment, so it can't say which program it was."
+      : "lockDown couldn't see which program it was." }));
+  }
+  return kids;
+}
+
+const BAIT_ADVICE = "Until you know this computer is clean, don't type your master password on it. Run a full virus scan " +
+  "(on Windows: Microsoft Defender's offline scan). From another device you trust, change the passwords of your email " +
+  "and other important accounts and sign out their other sessions. Treat anything saved in this computer's browsers as stolen.";
+
+async function showBaitWarn() {
+  const box = $("baitWarn");
+  let w = [];
+  try { w = await invoke("bait_warnings"); } catch { /* not on this system */ }
+  box.classList.toggle("hidden", !w.length);
+  if (!w.length) { box.replaceChildren(); return; }
+  const a = w[0], p = a.program;
+  const out = p ? p.connections.filter((c) => c.outside) : [];
+  const who = p ? ` by ${baseName(p.path)}${out.length ? `, which is connected to ${out[0].address}` : ""}`
+    : a.suspects.length ? ` (lockDown has a list of suspects)` : "";
+  box.replaceChildren(
+    h("b", { text: "A program opened one of your bait files. This computer might be compromised." }), h("br"),
+    `${baseName(a.file)} was ${BAIT_WHAT[a.what]} at ${when(a.at)}${who}.`,
+    w.length > 1 ? ` And ${w.length - 1} more.` : "",
+    " Don't type your master password here until you know it's clean.",
+    h("span", { class: "baitLinks" },
+      h("a", { href: "#", text: "Details", onclick: (e) => { e.preventDefault(); baitWarnings(); } }),
+      h("a", { href: "#", text: w.length > 1 ? "These were me" : "This was me", onclick: async (e) => { e.preventDefault(); await invoke("bait_dismiss", { id: null, trust: false }); showBaitWarn(); } })));
+}
+
+/** Every warning, with what to do, and a way to dismiss each (or trust the program). */
+async function baitWarnings() {
+  const w = await invoke("bait_warnings").catch(() => []);
+  if (!w.length) { closeModal(); showBaitWarn(); return; }
+  const done = async (id, trust) => { await invoke("bait_dismiss", { id, trust }); showBaitWarn(); baitWarnings(); };
+  modal("Bait files were opened",
+    h("div", { class: "bait" },
+      h("div", { class: "ask" }, icon("warning", 32), h("p", { text: BAIT_ADVICE })),
+      h("div", { class: "history" }, w.map((a) => h("div", { class: "baitAlert danger" }, baitDetails(a),
+        h("div", { class: "row" },
+          h("button", { text: "This was me", onclick: () => done(a.id, false) }),
+          a.program ? h("button", { text: "Trust this program", title: "Don't warn about this program again", onclick: () => done(a.id, true) }) : null)))),
+      h("div", { class: "buttons" },
+        w.length > 1 ? h("button", { text: "Dismiss all", onclick: () => done(null, false) }) : null,
+        h("button", { class: "default", text: "Close", onclick: closeModal }))));
+}
+
+T.event.listen("bait-alert", () => {
+  if (!$("lockScreen").classList.contains("hidden")) showBaitWarn();
+});
+
+/** The bait-files window: make or remove them, the Windows audit setup, what's happened, trusted programs. */
+async function doBait() {
+  let v;
+  try { v = await invoke("bait_status"); } catch (err) { toast(errText(err)); return; }
+  if (!v.supported) { modal("Bait files", h("p", { text: "Bait files work on Windows and Linux computers. A phone app can't see other apps' files, so there's nothing to bait there." })); return; }
+  const busy = (b) => { b.disabled = true; b.textContent = "Working…"; };
+  const intro = h("p", { text: "Bait files are fake password files, left where password stealers look. lockDown never opens them. " +
+    "If another program does, lockDown locks and warns you on its lock screen, with the program and what it's connected to when it can see that. " +
+    "The logins in them are made up." });
+  const kids = [intro];
+  if (!v.files.length) {
+    const make = h("button", { class: "default", text: "Make bait files" });
+    make.addEventListener("click", async () => {
+      busy(make);
+      try { const n = await invoke("bait_create"); toast(n ? `${n} bait files made.` : "Nothing made: files with those names are already there."); doBait(); }
+      catch (err) { toast(errText(err)); doBait(); }
+    });
+    kids.push(h("p", { text: "These files will be made (nothing of yours is overwritten):" }),
+      h("ul", {}, v.planned.map((p) => h("li", {}, h("code", { text: p })))),
+      h("p", { class: "note", text: "Leave them where they are, and don't open them yourself: that sets off the warning too. " +
+        "For two minutes after they're made, search indexing and virus scans can look at them without a warning." }),
+      h("div", { class: "buttons" }, make, h("button", { text: "Cancel", onclick: closeModal })));
+  } else {
+    kids.push(h("p", { text: "Watching:" }),
+      h("ul", {}, v.files.map((f) => h("li", {}, h("code", { text: f.path }), f.present ? "" : " (missing)"))));
+    if (v.accessUpdates === false) {
+      kids.push(h("p", { class: "note", text: "This computer doesn't record when a file was last read, so a read is only noticed while lockDown is running." }));
+    }
+    if (v.auditAvailable) {
+      if (!v.audit) {
+        const setup = h("button", { text: "Set up (asks for administrator permission)" });
+        setup.addEventListener("click", async () => {
+          busy(setup);
+          try { await invoke("bait_audit"); toast("Done. Sign out of Windows and back in once, so lockDown can read the log.", 9000); }
+          catch (err) { toast(errText(err), 6000); }
+          doBait();
+        });
+        kids.push(h("p", {}, h("b", { text: "Name the program every time, even when lockDown is closed. " }),
+          "Without this, lockDown can say a file was opened, but it can only name the program if it was watching at that moment, and often not even then. " +
+          "The setup turns on Windows' own file-access log for these files only, and lets your account read that log, so lockDown never needs administrator rights afterwards."),
+          h("div", { class: "buttons" }, setup));
+      } else if (v.auditReadable === false) {
+        kids.push(h("p", { text: "Windows' file-access log is on. Sign out of Windows and back in once, so lockDown can read it." }));
+      } else {
+        kids.push(h("p", { text: "Windows' file-access log is on: it records which program opens a bait file, while lockDown is closed too." }));
+      }
+    }
+    if (v.alerts.length) {
+      kids.push(h("p", {}, h("b", { text: "What happened" })),
+        h("div", { class: "history" }, v.alerts.map((a) => h("div", { class: "baitAlert" + (a.danger && !a.dismissed ? " danger" : "") },
+          baitDetails(a), a.dismissed ? h("p", { class: "note", text: "Dismissed." }) : null))));
+    }
+    if (v.trusted.length) {
+      kids.push(h("p", {}, h("b", { text: "Programs you trust with them" })),
+        h("ul", {}, v.trusted.map((t) => h("li", {}, h("code", { text: t }), " ",
+          h("a", { href: "#", text: "Stop trusting", onclick: async (e) => { e.preventDefault(); await invoke("bait_untrust", { path: t }); doBait(); } })))));
+    }
+    const remove = h("button", { text: "Remove bait files" });
+    remove.addEventListener("click", async () => {
+      if (!(await ask("Delete the bait files and stop watching?", { title: "Bait files", yes: "Remove", no: "Cancel" }))) { doBait(); return; }
+      try { await invoke("bait_remove"); toast("Bait files removed."); } catch (err) { toast(errText(err)); }
+      doBait();
+    });
+    kids.push(h("div", { class: "buttons" }, remove, h("button", { class: "default", text: "Close", onclick: closeModal })));
+  }
+  modal("Bait files", h("div", { class: "bait" }, kids));
+}
+$("tpBait").addEventListener("click", (e) => { e.preventDefault(); doBait(); });
+invoke("status").then((s) => $("tpBait").classList.toggle("hidden", s.mobile));
 
 // ------------------------------------------------------------------ auto-lock
 async function lockNow() {

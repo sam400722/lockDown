@@ -65,6 +65,7 @@
           </form>
           <a href="#" id="forgot" class="forgot hidden">Forgot your password or lost the key file?</a>
           <div class="lockWarns">
+          <div id="baitWarn" class="x11Warn hidden" role="alert"></div>
           <p id="injectWarn" class="x11Warn hidden" role="alert"><b>Another program put its code into lockDown.</b>
             A library set with LD_PRELOAD was still loaded after lockDown restarted without it, and it can read your
             master password as you type. Don't unlock here: look for LD_PRELOAD in ~/.profile,
@@ -135,6 +136,7 @@
             <div class="tpBody">
               <a href="#" id="tpPassword"><span data-icon="key"></span>Change master password</a>
               <a href="#" id="tpDecoy"><span data-icon="lock"></span>Decoy password</a>
+              <a href="#" id="tpBait"><span data-icon="warning"></span>Bait files</a>
               <a href="#" id="tpKeyCopy"><span data-icon="keyfile"></span>Save a copy of the key file</a>
               <a href="#" id="tpWords"><span data-icon="note"></span>Recovery words</a>
               <a href="#" id="tpAliases"><span data-icon="at"></span>Email aliases</a>

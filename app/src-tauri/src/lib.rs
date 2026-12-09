@@ -7,6 +7,7 @@
 //! Every vault is Paranoid (PARANOID.md) and needs its key file. The key file's bytes never pass through the page:
 //! the page only handles its *path*, and Rust reads and writes the file itself.
 
+mod bait;
 mod harden;
 #[cfg(target_os = "android")]
 mod phone;
@@ -19,7 +20,7 @@ mod sleep;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use lockdown_core::{
     decode_key_file, encode_key_file, file_version, generate_alias, generate_password, is_secret_name, key_file_fingerprint, new_key_file, Item,
@@ -27,6 +28,7 @@ use lockdown_core::{
 };
 use lockdown_core::{check_words, key_file_to_words, split_words, words_to_key_file, WordsCheck};
 use serde::{Deserialize, Serialize};
+use bait::Bait;
 use secure::{Bitmap, InputState, Inputs};
 use tauri::{AppHandle, Emitter, Manager, State};
 use zeroize::Zeroizing;
@@ -1401,6 +1403,113 @@ fn set_allow_screenshots(app: AppHandle, s: State<AppState>, allow: bool) -> Res
     Ok(())
 }
 
+// ---------------------------------------------------------------------------------------------- bait files
+
+/// Where the bait files go: the user's Documents and Downloads (bait.rs). Debug builds under test use folders in
+/// the throwaway test folder instead, never the real ones.
+fn bait_places(app: &AppHandle) -> Vec<PathBuf> {
+    #[cfg(debug_assertions)]
+    if let Some(d) = std::env::var_os("LOCKDOWN_TEST_DIR") {
+        let d = PathBuf::from(d);
+        return bait::FILES
+            .iter()
+            .map(|(name, folder)| {
+                let sub = d.join(match folder { bait::Folder::Documents => "Documents", bait::Folder::Downloads => "Downloads" });
+                let _ = std::fs::create_dir_all(&sub);
+                sub.join(name)
+            })
+            .collect();
+    }
+    bait::FILES
+        .iter()
+        .filter_map(|(name, folder)| {
+            let dir = match folder {
+                bait::Folder::Documents => app.path().document_dir(),
+                bait::Folder::Downloads => app.path().download_dir(),
+            };
+            Some(dir.ok()?.join(name))
+        })
+        .collect()
+}
+
+/// When a bait file is opened by something that isn't known or trusted: lock the vault (a password stealer may be
+/// running) and tell the page, which shows the warning on the lock screen.
+fn on_bait_danger(app: &AppHandle) -> bait::OnDanger {
+    let h = app.clone();
+    Arc::new(move |alert: &bait::Alert| {
+        let s = h.state::<AppState>();
+        if s.vault.lock().map(|g| g.is_some()).unwrap_or(false) {
+            lock_now(&h, &s);
+            let _ = h.emit("vault-locked", ());
+        }
+        let _ = h.emit("bait-alert", alert.clone());
+    })
+}
+
+#[tauri::command]
+fn bait_status(app: AppHandle, b: State<Arc<Bait>>) -> bait::View {
+    b.view(bait_places(&app))
+}
+
+/// For the lock screen: what's worth a warning and hasn't been dismissed.
+#[tauri::command]
+fn bait_warnings(b: State<Arc<Bait>>) -> Vec<bait::Alert> {
+    b.warnings()
+}
+
+/// Makes the bait files and starts watching them. Only with the vault open (the fake logins use its alias domain).
+#[tauri::command]
+async fn bait_create(app: AppHandle) -> Res<usize> {
+    blocking(app, |s, app| {
+        let domain = with_vault(s, |v| Ok(v.alias_domain().to_string()))?;
+        let b = app.state::<Arc<Bait>>().inner().clone();
+        let n = b.create(bait_places(app), &domain)?;
+        b.start(on_bait_danger(app));
+        Ok(n)
+    })
+    .await
+}
+
+#[tauri::command]
+fn bait_remove(s: State<AppState>, b: State<Arc<Bait>>) -> Res<()> {
+    with_vault(&s, |_| Ok(()))?;
+    b.remove();
+    Ok(())
+}
+
+/// Windows: the one-time administrator setup that has Windows log which program opens a bait file.
+#[tauri::command]
+async fn bait_audit(app: AppHandle) -> Res<()> {
+    blocking(app, |s, app| {
+        with_vault(s, |_| Ok(()))?;
+        let b = app.state::<Arc<Bait>>().inner().clone();
+        #[cfg(windows)]
+        {
+            bait::sys::audit_setup(&b.audit_files())?;
+            b.set_audit(true);
+            b.start(on_bait_danger(app));
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = b;
+            Err("only on Windows".into())
+        }
+    })
+    .await
+}
+
+/// Dismisses one warning (or all, without an id); `trust` also stops warnings about that program from now on.
+#[tauri::command]
+fn bait_dismiss(b: State<Arc<Bait>>, id: Option<u64>, trust: bool) {
+    b.dismiss(id, trust);
+}
+
+#[tauri::command]
+fn bait_untrust(b: State<Arc<Bait>>, path: String) {
+    b.untrust(&path);
+}
+
 // ---------------------------------------------------------------------------------------------- start
 
 /// The window may only ever show lockDown's own page. Any attempt to load something else (a link, a redirect, an
@@ -1534,6 +1643,9 @@ pub fn run() {
                     eprintln!("lockDown: screenshot protection: {e}");
                 }
             }
+            // Bait files (bait.rs): their record lives in the local folder, which doesn't roam with the account.
+            let bait = Arc::new(Bait::load(&local_dir));
+            app.manage(bait.clone());
             app.manage(AppState {
                 path: dir.join("vault.lockdown"),
                 dir,
@@ -1545,6 +1657,7 @@ pub fn run() {
                 lock_at: Mutex::new(None),
             });
             watch_idle(app.handle().clone());
+            bait.start(on_bait_danger(app.handle()));
             // Lock before sleep or hibernation and when the session or screen is locked (sleep.rs, sleep_windows.rs).
             #[cfg(any(target_os = "linux", windows))]
             {
@@ -1596,6 +1709,13 @@ pub fn run() {
             key_file_same_drive,
             make_alias,
             screen_readers,
+            bait_status,
+            bait_warnings,
+            bait_create,
+            bait_remove,
+            bait_audit,
+            bait_dismiss,
+            bait_untrust,
             quit
         ])
         .build(tauri::generate_context!())

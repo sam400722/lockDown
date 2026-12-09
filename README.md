@@ -84,6 +84,13 @@ That's the same reason as `install-system` on Linux. For you only, it goes in yo
   only the decoy is seen. A file with a decoy looks exactly like one without: same size, same layout, nothing
   readable. The honest limits are in [PARANOID.md](PARANOID.md) 7.6; the main one is that someone with several
   copies of the file from different times can see which part of it changes.
+- **Bait files** (Security > Bait files, Windows and Linux, off until you turn them on): fake password files left in
+  Documents and Downloads, where password stealers look. lockDown never opens them. If another program does,
+  lockDown locks and its lock screen warns that the computer might be compromised. When it can tell, it names the
+  program, says whether it's in a folder only an administrator can write to, and lists the internet addresses it's
+  connected to (read from the system's own table; lockDown never goes online). On Windows, an optional one-time
+  administrator setup has Windows log the program every time, even with lockDown closed. Limits are in
+  [PARANOID.md](PARANOID.md) 7.7.
 - Logins, notes and identities; titles, usernames, URLs and sizes are encrypted too (body padded to size buckets).
 - **Encrypted export/import** between devices: an export is sealed like the vault, with its own password and the
   same key file; importing merges (newest edit wins, deletions carry over). Old v0.1 exports still import.

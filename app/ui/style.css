@@ -85,6 +85,18 @@ button.go:focus-visible { outline: 1px dotted #fff; outline-offset: 2px; }
 .x11Warn .x11Hide { display: block; margin-top: 4px; color: #0645ad; }
 .x11Warn code { font-size: 10px; background: #f0f0d8; padding: 0 2px; }
 #injectWarn { background: #ffe1e1; border-color: #a00; }
+#baitWarn { background: #ffe1e1; border-color: #a00; }
+#baitWarn .baitLinks { display: flex; gap: 12px; margin-top: 4px; }
+#baitWarn .baitLinks a { color: #0645ad; }
+.dialog .bait ul { margin: 4px 0 8px; padding-left: 18px; }
+.dialog .bait li { margin-bottom: 6px; }
+.dialog .bait code { font-size: 11px; word-break: break-all; }
+.dialog .bait .baitAlert { border: 1px solid #a0a0a0; background: #fff; padding: 6px 8px; margin-bottom: 8px; }
+.dialog .bait .baitAlert.danger { border-color: #a00; background: #fff4f4; }
+.dialog .bait .baitAlert p { margin: 2px 0; }
+.dialog .bait .baitAlert .row { display: flex; gap: 8px; margin-top: 6px; }
+.dialog .bait .outside { color: #a00; font-weight: bold; }
+.dialog .bait .history { max-height: 220px; overflow-y: auto; }
 .lockWarns { max-height: 200px; overflow-y: auto; }
 .lockWarns .x11Warn { margin-top: 8px; }
 .dialog .resetWord { width: 100%; margin-top: 8px; font-family: monospace; letter-spacing: 1px; }

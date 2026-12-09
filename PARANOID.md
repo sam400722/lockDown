@@ -1,4 +1,4 @@
-# Paranoid: specification (draft 9)
+# Paranoid: specification (draft 10)
 
 **Status: built on desktop (format version 4, with decoy vaults, since v0.5.0).** Key derivation (sections 3 and 4,
 `core/src/paranoid.rs`), the seal (section 6, `core/src/cascade.rs`), the file format and the upgrades from v0.1 and
@@ -306,6 +306,64 @@ holding the file couldn't learn by trying a password themselves.
    - **The decoy has to be believable**: a few real-looking logins, used now and then.
    - Outside the file, the operating system may keep traces of what was done in either vault (recent-files lists
      of export dialogs, clipboard history).
+7. **Bait files** (desktop, off until the user turns them on; draft 10). Fake password files placed where
+   password stealers look, to notice one running. Analyses of the common stealers (Lumma, Ailurophile, Vidar,
+   ViperSoftX, 2024-2026) agree on where they search: the user's folders, Documents, Downloads and Desktop first,
+   for `.txt`, `.csv` and `.doc` files named like `*pass*`, `*seed*`, `*wallet*` or `*login*`, and for password
+   manager files (`.kdbx`). lockDown makes four: `Documents\Passwords backup.txt`, `Documents\wallet seed.txt`
+   (24 words from the recovery-word list), `Documents\Passwords.kdbx` (a KeePass 4 signature, then random bytes)
+   and `Downloads\Chrome Passwords.csv` (a browser export's layout). It never overwrites a file that's already
+   there, and it never touches real browser or app files. The logins are made up: usernames only, unless the user
+   has an alias domain, in which case some are addresses there (so no real person's address is in them).
+   Removing them deletes only files that are still the size lockDown made them.
+
+   **How a read is noticed:**
+   - **The last-access time.** Each file's is set three days before it was written. Windows (NTFS, where
+     last-access updates are on) and Linux (relatime, the default) then record the next read, while lockDown is
+     closed too. lockDown compares at start and every ten minutes, reports a change, and puts the time back. It
+     reads only metadata, never the file. This says when, not who.
+   - **A live watch while lockDown runs.** On Windows, an oplock on each file, held through a handle that can only
+     read attributes (so holding it reads nothing and logs nothing). Any other program's open breaks it, for a
+     read or a copy alike. Metadata reads, folder listings and Defender scans don't break it; all of this was
+     tested. The opener then waits until lockDown lets go. Meanwhile lockDown notes the programs that started in
+     the 90 seconds before, and their connections, while the opener is certainly still running. After letting go
+     it asks Restart Manager for a further 1.5 seconds which programs have the file open, to name one that keeps
+     it open. On Linux the watch is inotify (open and read events), followed at once by a look through `/proc`
+     for the same two things.
+   - **Windows' file-access audit log** (optional, one-time administrator setup). It turns on the "File System"
+     audit subcategory (by GUID, since its name depends on the system's language), adds a "read data" audit entry
+     for Everyone to each bait file, and adds the user to Event Log Readers. The script is passed on the command
+     line (`-EncodedCommand`), not in a file another program could swap before it runs elevated. Windows then logs
+     the full path and process number of every program that opens a bait file. lockDown reads those entries
+     (event 4663) every ten seconds without administrator rights, and checks whether that process is still
+     running and what it's connected to.
+   - Connections come from the system's own table (`GetExtendedTcpTable`, `/proc/net/tcp`). An address counts as
+     "on the internet" unless it's loopback, private, link-local or carrier-grade NAT (VPNs such as Tailscale use
+     100.64.0.0/10). Nothing is looked up, and lockDown makes no network connection of its own.
+   - Events about one file within two minutes of each other are one alert. Defender, Windows Search, Notepad,
+     File Explorer and the Linux search indexers are named and don't set off the warning, but only when the
+     program sits in a folder only an administrator can write to. The user can also mark a program as trusted.
+     Anything else locks the vault and puts the warning on the lock screen. New files settle for two minutes
+     first, because indexers and scanners look at a new file once, and Windows Search is told not to index them.
+
+   **Honest limits:**
+   - **Without the audit setup it often can't name the program.** A stealer opens, copies and closes a file in
+     milliseconds. The suspects are programs that started just before; a stealer that's been running for a while,
+     or one inside another program, isn't among them.
+   - **With lockDown closed and no audit setup, a copy can go unnoticed.** Windows' CopyFile (.NET's
+     `File.Copy`) leaves the last-access time alone; reads update it. Last-access updates can also be turned off
+     (Windows `fsutil behavior set disablelastaccess 1`, Linux `noatime`); the window says so.
+   - **A stealer that skips these files, or looks only at browser data, isn't seen.** This catches the common
+     file grabbers, not every theft.
+   - **It notices after the fact.** By the time the warning shows, the stealer has whatever it already took. The
+     warning's advice is to stop typing the master password on that computer and to change passwords from another
+     device.
+   - **lockDown's record of the files (`bait.json`) is not sealed** (it has to be read while locked). Malware
+     running as the user can delete the files, the record, or lockDown itself. With the audit setup, Windows' log
+     survives that, but malware with administrator rights can clear it (Windows logs the clearing).
+   - **Opening a bait file yourself sets off the warning**, and so do backup and sync programs that read
+     Documents (OneDrive, Dropbox), which would also upload the fake files. Mark such a program as trusted.
+   - The connection list shows TCP only, and only connections open at the moment lockDown looked.
 
 ## 8. Security argument (sketch; the full write-up is a deliverable)
 
@@ -464,6 +522,9 @@ v1 code stays untouched, and v1 files open exactly as before.
 
 ## Changes
 
+- **Draft 10** (2026-12-09): bait files (7.7), outside the vault format: fake password files, a last-access mark,
+  a live watch (oplock or inotify), and an optional Windows audit log, with the program and its connections when
+  they can be seen.
 - **Draft 9** (2026-12-09): format version 4, with two spaces and decoy vaults (5, 7.6). Each space authenticates
   only the header and itself; both slots are tried at every unlock; regions are at least 256 KiB. Password changes
   keep the header's salts and settings. Rollback records are sealed, padded and shuffled. Every unlock saves.

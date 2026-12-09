@@ -53,7 +53,8 @@ pub use imp::protect_children;
 /// file modes instead (lib.rs `make_private`).
 #[cfg(windows)]
 pub use imp::private_path;
-#[cfg(all(windows, test))]
+/// Windows: the user's SID, for the bait files' audit setup (bait_windows.rs).
+#[cfg(windows)]
 pub use imp::{token_user, user_sid};
 
 /// Linux: what lockDown does with its environment at start-up (see [`linux_start`]).
